@@ -1,46 +1,46 @@
 
-имя: действия/deploy-pages@v4
+name: VPN Auto Update
 
-на:
-  расписание:
-    - хрон: '17,47 * * * *'
+on:
+  schedule:
+    - cron: '17,47 * * * *'
   workflow_dispatch:
-  толкать:
-    ветви: [основной]
+  push:
+    branches: [main]
 
-разрешения:
-  содержание: читать
-  страницы: писать
-  ид-токен: писать
+permissions:
+  contents: read
+  pages: write
+  id-token: write
 
-параллелизм:
-  группа: страницы
-  отмена в процессе: ложный
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
-работа:
-  обновлять:
-    наезжает: убунту-последняя веѵрсия
+jobs:
+  update:
+    runs-on: ubuntu-latest
 
-    окружающая среда:
-      имя: github-страницы
-      URL-адрес: ${{ шаги.развертки.выходы.page_url }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
 
-    шаги:
-      - использует: действия/checkout@v4
+    steps:
+      - uses: actions/checkout@v4
 
-      - использует: действия/setup-python@v5
-        с:
-          питон-версия: '3.12'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-      - имя: Обновить подписки
-        бегать: обновление Python.py
+      - name: Update subscriptions
+        run: python update.py
 
-      - использует: действия/configure-pages@v5
+      - uses: actions/configure-pages@v5
 
-      - использует: действия/upload-pages-artifact@v3
-        с:
-          путь: публичный
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
 
-      - имя: Опубликовать сайт
-        идентификатор: развертывание
-        использует: действия/deploy-pages@v4
+      - name: Publish website
+        id: deployment
+        uses: actions/deploy-pages@v4
