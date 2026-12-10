@@ -1,77 +1,72 @@
 
-импорт urllib.запрос
-импорт база64
-импорт повторно
-импорт html
-от pathlib импорт Путь
-от дата и время импорт дата и время, часовой пояс
+import urllib.request
+import base64
+import re
+from pathlib import Path
+from datetime import datetime, timezone
 
-БАЗА = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/"
+BASE = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/"
 
-ИСТОЧНИКИ = {
-    "белый": [
+SOURCES = {
+    "white": [
         "Vless-Reality-White-Lists-Rus-Mobile.txt",
         "WHITE-CIDR-RU-checked.txt"
     ],
-    "черный": [
+    "black": [
         "BLACK_VLESS_RUS.txt",
         "BLACK_VLESS_RUS_mobile.txt"
     ]
 }
 
-ВНЕ = Путь("публичный")
-ВНЕ.мкдир(exist_ok=Инственный)
+OUT = Path("public")
+OUT.mkdir(exist_ok=True)
 
-деф скачать(имя файла):
-    req = urllib.запрос.Запрос(
-        БАЗА + имя файла,
-        заголовки={"Пользователь-Агент": "ВПН-Авто/1.0"}
-    )
-    с урллиб.запрос.urlopen(req, тайм-аут=60) как р:
-        возвращаться р.читать().декодировать("утф-8-сиг")
+groups = {}
 
-деф извлекать(текст):
-    возвращаться повторно.финдалл(r'vless://[^\s"<>]+', текст)
+for group, sources in SOURCES.items():
+    keys = {}
 
-деф уникальный(ключи):
-    результат = {}
-    для ключ в ключи:
-        результат.установитьпо умолчанию(ключ.расколоть("#")[0], ключ)
-    возвращаться список(результат.ценности())
+    for source in sources:
+        try:
+            req = urllib.request.Request(
+                BASE + source,
+                headers={"User-Agent": "VPN-Auto"}
+            )
 
-деф сохранять(имя, ключи):
-    текст = "\н".присоединиться(ключи)
-    (ВНЕ / ф"{имя}.текст").написать_текст(
-        текст, кодировка="утф-8"
-    )
-    (ВНЕ / ф"{имя}-base64.txt").написать_текст(
-        база64.b64кодирвать(текст.кодировать()).декодировать()
-    )
+            with urllib.request.urlopen(req, timeout=60) as response:
+                content = response.read().decode("utf-8-sig")
 
-группы = {}
+            found = re.findall(r'vless://[^\s"<>]+', content)
 
-для группа, источники в ИСТОЧНИКИ.предметы():
-    ключи = []
+            for key in found:
+                keys.setdefault(key.split("#")[0], key)
 
-    для источник в источники:
-        пытаться:
-            найденный = извлекать(скачать(источник))
-            ключи.продлевать(найденный)
-            печать(источник, лен(найденный))
-        кроме Исключение как е:
-            печать(источник, е)
+            print(source, len(found))
 
-    группы[группа] = уникальный(ключи)
+        except Exception as e:
+            print(source, str(e))
+
+    groups[group] = list(keys.values())
 
     if not groups[group]:
         raise RuntimeError(f"No keys: {group}")
 
-groups["all"] = unique(
-    groups["white"] + groups["black"]
-)
+groups["all"] = list({
+    key.split("#")[0]: key
+    for key in groups["white"] + groups["black"]
+}.values())
 
 for name, keys in groups.items():
-    save(name, keys)
+    content = "\n".join(keys)
+
+    (OUT / f"{name}.txt").write_text(
+        content, encoding="utf-8"
+    )
+
+    (OUT / f"{name}-base64.txt").write_text(
+        base64.b64encode(content.encode()).decode()
+    )
+
     print(name, len(keys))
 
 updated = datetime.now(timezone.utc).strftime(
@@ -110,12 +105,12 @@ button {
 a { color: #aabbff; }
 </style>
 <h1>VPN Auto</h1>
-<p>Автоматически обновляемые подписки</p>
+<p>Автоматические VPN-подписки</p>
 """
 
 names = {
     "white": "Белые списки",
-    "black": "Обычный VPN",
+    "black": "Чёрные списки",
     "all": "Все серверы"
 }
 
@@ -127,12 +122,12 @@ for name, keys in groups.items():
     <button onclick="copy('{name}.txt')">
     Копировать подписку
     </button>
-    <p><a href="{name}-base64.txt">
-    Подписка Base64</a></p>
+    <p><a href="{name}-base64.txt">Base64</a></p>
     </section>
     """
 
 page += f"<p>Обновлено: {updated}</p>"
+
 page += """
 <p>Источник:
 <a href="https://github.com/igareck/vpn-configs-for-russia">
