@@ -46,7 +46,7 @@ def public_endpoint(node):
 
 def config(name, nodes, auto=False, port=10808, probe_url=PROBE_URL, testing=False):
     assert nodes
-    result = {'remarks':name,'log':{'loglevel':'warning'},'inbounds':[
+    result = {'remarks':name,'log':{'loglevel':'debug'},'inbounds':[
         {'tag':'socks','listen':'127.0.0.1','port':port,'protocol':'socks','settings':{'auth':'noauth','udp':True}}],
         'outbounds':copy.deepcopy(nodes)+[{'tag':'block','protocol':'blackhole'}]}
     if not testing:
