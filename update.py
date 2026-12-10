@@ -1,148 +1,167 @@
 
-import urllib.request
-import base64
+import json
 import re
+import base64
+import urllib.request
+from urllib.parse import quote
 from pathlib import Path
-from datetime import datetime, timezone
-
-BASE = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/"
-
-SOURCES = {
-    "white": [
-        "Vless-Reality-White-Lists-Rus-Mobile.txt",
-        "WHITE-CIDR-RU-checked.txt"
-    ],
-    "black": [
-        "BLACK_VLESS_RUS.txt",
-        "BLACK_VLESS_RUS_mobile.txt"
-    ]
-}
 
 OUT = Path("public")
 OUT.mkdir(exist_ok=True)
 
+MIRRORS = [
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/",
+    "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/",
+    "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/",
+    "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/",
+    "https://raw.githack.com/igareck/vpn-configs-for-russia/main/"
+]
+
+SOURCES = {
+    "black": [
+        "BLACK_VLESS_RUS_mobile",
+        "BLACK_VLESS_RUS",
+        "BLACK_SS+All_RUS"
+    ],
+    "white": [
+        "Vless-Reality-White-Lists-Rus-Mobile",
+        "WHITE-CIDR-RU-all",
+        "WHITE-CIDR-RU-checked",
+        "WHITE-SNI-RU-all"
+    ]
+}
+
+def download(path):
+    for mirror in MIRRORS:
+        try:
+            req = urllib.request.Request(
+                mirror + quote(path, safe="/"),
+                headers={"User-Agent": "VPN-Auto/2.0"}
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read().decode("utf-8-sig")
+
+            if not data.strip():
+                continue
+
+            if data.lstrip().startswith("<"):
+                continue
+
+            return data
+
+        except Exception:
+            continue
+
+    raise RuntimeError("Download failed: " + path)
+
+
 groups = {}
 
 for group, sources in SOURCES.items():
-    keys = {}
+    profiles = []
+    links = {}
 
     for source in sources:
         try:
-            req = urllib.request.Request(
-                BASE + source,
-                headers={"User-Agent": "VPN-Auto"}
+            raw = download(source + ".txt")
+
+            found = re.findall(
+                r'(?:vless|vmess|ss|trojan|hysteria2|hy2)://[^\s"<>]+',
+                raw
             )
 
-            with urllib.request.urlopen(req, timeout=60) as response:
-                content = response.read().decode("utf-8-sig")
+            for link in found:
+                links.setdefault(link.split("#")[0], link)
 
-            found = re.findall(r'vless://[^\s"<>]+', content)
-
-            for key in found:
-                keys.setdefault(key.split("#")[0], key)
-
-            print(source, len(found))
+            print(source, "links:", len(found))
 
         except Exception as e:
-            print(source, str(e))
+            print(str(e))
 
-    groups[group] = list(keys.values())
+        try:
+            if group == "black":
+                path = (
+                    "Export/Happ/RU_DIRECT/"
+                    + source + "_Happ_rudirect.json"
+                )
+            else:
+                path = (
+                    "Export/Happ/GLOBAL/"
+                    + source + "-Happ-global.json"
+                )
 
-    if not groups[group]:
-        raise RuntimeError(f"No keys: {group}")
+            data = json.loads(download(path))
 
-groups["all"] = list({
-    key.split("#")[0]: key
-    for key in groups["white"] + groups["black"]
-}.values())
+            if isinstance(data, dict):
+                data = [data]
 
-for name, keys in groups.items():
-    content = "\n".join(keys)
+            if isinstance(data, list):
+                profiles.extend(
+                    p for p in data
+                    if isinstance(p, dict)
+                    and "outbounds" in p
+                )
 
-    (OUT / f"{name}.txt").write_text(
-        content, encoding="utf-8"
+            print(source, "profiles:", len(data))
+
+        except Exception as e:
+            print(source, "JSON unavailable:", str(e))
+
+    if not profiles:
+        raise RuntimeError("No profiles: " + group)
+
+    groups[group] = profiles
+
+    raw = "\n".join(links.values())
+
+    (OUT / f"{group}.txt").write_text(
+        raw, encoding="utf-8"
     )
 
-    (OUT / f"{name}-base64.txt").write_text(
-        base64.b64encode(content.encode()).decode()
+    (OUT / f"{group}-base64.txt").write_text(
+        base64.b64encode(raw.encode()).decode()
     )
 
-    print(name, len(keys))
+    print(group, "total profiles:", len(profiles))
 
-updated = datetime.now(timezone.utc).strftime(
-    "%d.%m.%Y %H:%M UTC"
+Path("profiles.json").write_text(
+    json.dumps(groups, ensure_ascii=False),
+    encoding="utf-8"
 )
 
-page = """
-<!DOCTYPE html>
-<html lang="ru">
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>VPN Auto</title>
-<style>
-body {
-    background: #10131b;
-    color: white;
-    font-family: Arial, sans-serif;
-    max-width: 650px;
-    margin: 40px auto;
-    padding: 20px;
-}
-section {
-    background: #202633;
-    padding: 20px;
-    margin: 15px 0;
-    border-radius: 16px;
-}
-button {
-    background: #456cf5;
-    color: white;
-    border: 0;
-    padding: 14px;
-    border-radius: 10px;
-    cursor: pointer;
-}
-a { color: #aabbff; }
-</style>
-<h1>VPN Auto</h1>
-<p>Автоматические VPN-подписки</p>
-"""
+all_links = {}
 
-names = {
-    "white": "Белые списки",
-    "black": "Чёрные списки",
-    "all": "Все серверы"
-}
+for group in ("white", "black"):
+    for link in (OUT / f"{group}.txt").read_text(
+        encoding="utf-8"
+    ).splitlines():
+        all_links.setdefault(link.split("#")[0], link)
 
-for name, keys in groups.items():
-    page += f"""
-    <section>
-    <h2>{names[name]}</h2>
-    <p>Серверов: {len(keys)}</p>
-    <button onclick="copy('{name}.txt')">
-    Копировать подписку
-    </button>
-    <p><a href="{name}-base64.txt">Base64</a></p>
-    </section>
-    """
+raw = "\n".join(all_links.values())
 
-page += f"<p>Обновлено: {updated}</p>"
+(OUT / "all.txt").write_text(raw, encoding="utf-8")
 
-page += """
-<p>Источник:
-<a href="https://github.com/igareck/vpn-configs-for-russia">
-igareck/vpn-configs-for-russia</a></p>
-<script>
-async function copy(file) {
-    await navigator.clipboard.writeText(
-        new URL(file, location.href).href
-    );
-    alert("Ссылка скопирована!");
-}
-</script>
-</html>
-"""
-
-(OUT / "index.html").write_text(
-    page, encoding="utf-8"
+(OUT / "all-base64.txt").write_text(
+    base64.b64encode(raw.encode()).decode()
 )
+
+for name in (
+    "TOP100",
+    "ALL",
+    "VANILLA",
+    "OBFS4",
+    "WEBTUNNEL"
+):
+    filename = f"TOR_BRIDGES_{name}.txt"
+
+    try:
+        data = download("TOR-BRIDGES/" + filename)
+
+        (OUT / filename).write_text(
+            data, encoding="utf-8"
+        )
+
+        print("Tor:", filename)
+
+    except Exception as e:
+        print(str(e))
