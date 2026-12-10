@@ -15,7 +15,11 @@ from pathlib import Path
 
 OUT = Path('public')
 WORKERS = 20
-MAX_NODES = 30
+MAX_NODES = 10
+YOUTUBE_MAX_NODES = 5
+MIN_MBPS = 5
+SPEED_BYTES = 2000000
+SPEED_URL = f"https://speed.cloudflare.com/__down?bytes={SPEED_BYTES}"
 MAX_CANDIDATES = 3000
 MAX_LATENCY = 2000
 YOUTUBE_MAX_LATENCY = 2500
@@ -48,7 +52,7 @@ def config(name, nodes, auto=False, port=10808, probe_url=PROBE_URL, testing=Fal
     if not testing:
         result['inbounds'].append({'tag':'http','listen':'127.0.0.1','port':10809,'protocol':'http','settings':{}})
     if auto:
-        result['observatory'] = {'subjectSelector':['proxy-'],'probeURL':probe_url,'probeInterval':'60s','enableConcurrency':True}
+        result['observatory'] = {'subjectSelector':['proxy-'],'probeURL':probe_url,'probeInterval':'30s','enableConcurrency':True}
         result['routing'] = {'domainStrategy':'AsIs','balancers':[{'tag':'auto','selector':['proxy-'],'fallbackTag':nodes[0]['tag'],'strategy':{'type':'leastPing'}}], 'rules':[{'type':'field','network':'tcp,udp','balancerTag':'auto'}]}
     return result
 
@@ -72,6 +76,22 @@ def probe(port,url,timeout,limit):
         values.append(float(parts[1])*1000)
     ms=round(statistics.median(values))
     return ms if ms<=limit else None
+
+
+def speed_test(port):
+    try:
+        r = subprocess.run([
+            'curl','--silent','--show-error','--fail','--noproxy','',
+            '--socks5-hostname',f'127.0.0.1:{port}',
+            '--max-time','12','--max-filesize',str(SPEED_BYTES),
+            '--output','/dev/null','--write-out','%{http_code} %{size_download} %{speed_download}',
+            SPEED_URL],capture_output=True,text=True,timeout=14)
+        code,size,speed=r.stdout.split()
+        if r.returncode or code!='200' or int(size)!=SPEED_BYTES:
+            return None
+        return float(speed)*8/1000000
+    except Exception:
+        return None
 
 
 def check(item):
@@ -99,6 +119,14 @@ def check(item):
                 return key,None,None,None,'startup_timeout'
             ms=probe(port,PROBE_URL,6,MAX_LATENCY)
             yt=probe(port,YOUTUBE_URL,8,YOUTUBE_MAX_LATENCY)
+            if yt is not None:
+                # Require a full HTTPS download, not only a 204 response.
+                if node.get('streamSettings',{}).get('network') == 'grpc':
+                    yt=None
+                else:
+                    mbps=speed_test(port)
+                    if mbps is None or mbps < MIN_MBPS:
+                        yt=None
             country=None
             if ms is not None or yt is not None:
                 trace=curl(port,GEO_URL,6,body=True) or ''
@@ -164,7 +192,7 @@ def main():
     ranked={g:sorted((k for k in members if k in alive),key=alive.get) for g,members in groups.items()}
     yt_ranked=sorted(youtube,key=youtube.get)
     def auto(title,keys,url=PROBE_URL):
-        selected=keys[:MAX_NODES]
+        selected=keys[:YOUTUBE_MAX_NODES if url==YOUTUBE_URL else MAX_NODES]
         return config(f'{title} ({len(selected)})',[nodes[k] for k in selected],True,probe_url=url)
     def single(k,ms):
         return config(f'[{ms} ms] {geo.get(k, "??")} | {groups["all"][k]}',[nodes[k]])
@@ -213,11 +241,11 @@ def main():
         if (OUT/file).exists(): card(name,file,1)
     updated=datetime.now(timezone.utc).strftime('%d.%m.%Y %H:%M UTC')
     write_json('stats.json',{'updated':updated,'checked':len(queue),'working':len(alive),'youtube':len(youtube),'white':len(ranked['white']),'black':len(ranked['black']),'countries':country_stats,'diagnostics':dict(errors)})
-    page='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VPN Auto 4.0</title><style>body{background:#10131b;color:#eee;font:16px Arial;max-width:700px;margin:30px auto;padding:18px}section{background:#202633;padding:20px;border-radius:16px;margin:15px 0}button{background:#456cf5;color:white;padding:14px;border:0;border-radius:10px;width:100%;cursor:pointer}a{color:#aabbff}</style><h1>VPN Auto 4.0</h1>'''
+    page='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VPN Auto 4.1</title><style>body{background:#10131b;color:#eee;font:16px Arial;max-width:700px;margin:30px auto;padding:18px}section{background:#202633;padding:20px;border-radius:16px;margin:15px 0}button{background:#456cf5;color:white;padding:14px;border:0;border-radius:10px;width:100%;cursor:pointer}a{color:#aabbff}</style><h1>VPN Auto 4.1</h1>'''
     page+=f'<p>{updated} · Проверено: {len(queue)} · Интернет: {len(alive)} · YouTube: {len(youtube)}</p>'+''.join(cards)
-    page+='''<p>Страна определяется по выходному IP через Cloudflare. Проверки GitHub не гарантируют доступность у вашего оператора. TXT и Tor не проверяются. YouTube проверяется по HTTPS, не по скорости видео.</p><p><a href="stats.json">Статистика</a> · <a href="https://github.com/igareck/vpn-configs-for-russia">Источник</a></p><script>async function copy(file){await navigator.clipboard.writeText(new URL(file,location.href).href);alert('Ссылка скопирована!')}</script></html>'''
+    page+='''<p>Страна определяется по выходному IP через Cloudflare. Проверки GitHub не гарантируют доступность у вашего оператора. TXT и Tor не проверяются. YouTube: HTTPS и загрузка 2 МБ с Cloudflare не медленнее 5 Мбит/с; это не тест видеопотока Googlevideo.</p><p><a href="stats.json">Статистика</a> · <a href="https://github.com/igareck/vpn-configs-for-russia">Источник</a></p><script>async function copy(file){await navigator.clipboard.writeText(new URL(file,location.href).href);alert('Ссылка скопирована!')}</script></html>'''
     (OUT/'index.html').write_text(page,encoding='utf-8')
-    print('VPN Auto 4.0 generated successfully',flush=True)
+    print('VPN Auto 4.1 generated successfully',flush=True)
 
 if __name__=='__main__':
     main()
