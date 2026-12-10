@@ -4,7 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote
 
 OUT = Path("public")
-MAX_NODES = 30
+MAX_NODES = 3000
 
 def convert(link, tag):
     u = urlsplit(link.strip())
