@@ -20,6 +20,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v5
@@ -27,11 +28,22 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-          
-      - name: Update subscriptions
+
+      - name: Install Xray
         run: |
-          python update.py
-          python autoselect.py
+          curl -fL --retry 3 \
+            https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip \
+            -o xray.zip
+
+          unzip -o xray.zip -d xray-core
+          sudo install -m 755 xray-core/xray /usr/local/bin/xray
+          xray version
+
+      - name: Download subscriptions
+        run: python update.py
+
+      - name: Check VPN servers
+        run: python -u autoselect.py
 
       - name: Check generated files
         run: ls -lah public/
