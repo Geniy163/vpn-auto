@@ -1,10 +1,11 @@
 
 import json
+import random
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote
 
 OUT = Path("public")
-MAX_NODES = 3000
+MAX_NODES = 999
 
 def convert(link, tag):
     u = urlsplit(link.strip())
@@ -121,7 +122,7 @@ def config(name, nodes, auto=False):
         result["observatory"] = {
             "subjectSelector": ["proxy-"],
             "probeURL": "https://www.gstatic.com/generate_204",
-            "probeInterval": "60s",
+            "probeInterval": "180s",
             "enableConcurrency": True
         }
 
@@ -164,6 +165,7 @@ for group in ("white", "black", "all"):
         except Exception as e:
             print("Skipped:", group, i, str(e))
 
+    random.shuffle(nodes)
     groups[group] = nodes
 
 
