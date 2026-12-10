@@ -12,22 +12,66 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, parse_qs, unquote
+import uuid
 
 OUT = Path('public')
 WORKERS = 20
 MAX_NODES = 10
 YOUTUBE_MAX_NODES = 5
-MIN_MBPS = 5
+MIN_MBPS = 1.5
 SPEED_BYTES = 2000000
 SPEED_URL = f"https://speed.cloudflare.com/__down?bytes={SPEED_BYTES}"
 MAX_CANDIDATES = 3000
-MAX_LATENCY = 2000
-YOUTUBE_MAX_LATENCY = 2500
+MAX_LATENCY = 4000
+YOUTUBE_MAX_LATENCY = 5000
 PROBE_URL = 'https://www.gstatic.com/generate_204'
 YOUTUBE_URL = 'https://www.youtube.com/generate_204'
 GEO_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
 PROTOCOLS = {'vless', 'vmess', 'trojan', 'shadowsocks'}
 COUNTRIES = {'DE':'Германия','NL':'Нидерланды','FI':'Финляндия','EE':'Эстония','LT':'Литва','PL':'Польша','GB':'Великобритания','US':'США','FR':'Франция','SE':'Швеция','LV':'Латвия','CH':'Швейцария','AT':'Австрия','CZ':'Чехия','CA':'Канада','JP':'Япония','SG':'Сингапур'}
+
+
+def masked_vless(link):
+    """Convert the supported raw TCP VLESS subset without dropping FinalMask."""
+    u = urlsplit(link)
+    if u.scheme != 'vless' or not u.hostname or not u.port or not u.username:
+        raise ValueError('not_vless')
+    q = parse_qs(u.query, keep_blank_values=True)
+    if any(len(v) != 1 for v in q.values()):
+        raise ValueError('duplicate_parameter')
+    def get(k, default=''):
+        return q.get(k, [default])[0]
+    if not get('fm'):
+        raise ValueError('no_finalmask')
+    if get('type', 'tcp') not in ('tcp', 'raw') or get('headerType', 'none') != 'none':
+        raise ValueError('unsupported_transport')
+    allowed = {'encryption','flow','fm','pbk','security','sid','sni','type','fp','spx','pqv','alpn','headerType'}
+    if set(q) - allowed:
+        raise ValueError('unsupported_parameter')
+    mask = json.loads(get('fm'))
+    if not isinstance(mask, dict) or not mask.get('tcp'):
+        raise ValueError('invalid_finalmask')
+    # Preserve the complete original mask, including multiple masks and ranges.
+    security = get('security', 'none')
+    stream = {'network':'raw','security':security,'finalmask':mask}
+    if security == 'reality':
+        if not get('pbk') or not get('sni'):
+            raise ValueError('missing_reality_parameters')
+        stream['realitySettings'] = {'serverName':get('sni'), 'publicKey':get('pbk'), 'fingerprint':get('fp','chrome'), 'shortId':get('sid'), 'spiderX':get('spx','/')}
+        if get('pqv'):
+            stream['realitySettings']['mldsa65Verify'] = get('pqv')
+    elif security == 'tls':
+        stream['tlsSettings'] = {'serverName':get('sni',u.hostname),'fingerprint':get('fp','chrome'),'allowInsecure':False}
+        if get('alpn'):
+            stream['tlsSettings']['alpn'] = get('alpn').split(',')
+    elif security != 'none':
+        raise ValueError('unsupported_security')
+    user = {'id':str(uuid.UUID(unquote(u.username))), 'encryption':get('encryption','none')}
+    if get('flow'):
+        user['flow'] = get('flow')
+    node = {'protocol':'vless','settings':{'vnext':[{'address':u.hostname,'port':u.port,'users':[user]}]},'streamSettings':stream}
+    return node, unquote(u.fragment) or 'VLESS FinalMask'
 
 
 def endpoints(node):
@@ -46,7 +90,7 @@ def public_endpoint(node):
 
 def config(name, nodes, auto=False, port=10808, probe_url=PROBE_URL, testing=False):
     assert nodes
-    result = {'remarks':name,'log':{'loglevel':'debug'},'inbounds':[
+    result = {'remarks':name,'log':{'loglevel':'warning'},'inbounds':[
         {'tag':'socks','listen':'127.0.0.1','port':port,'protocol':'socks','settings':{'auth':'noauth','udp':True}}],
         'outbounds':copy.deepcopy(nodes)+[{'tag':'block','protocol':'blackhole'}]}
     if not testing:
@@ -153,6 +197,7 @@ def main():
     OUT.mkdir(exist_ok=True)
     source=json.loads(Path('profiles.json').read_text(encoding='utf-8'))
     nodes={}; groups={'white':{},'black':{}}
+    raw_links={}; raw_masks={}; parse_errors=Counter()
     for group in groups:
         found=skipped=0
         for profile in source[group]:
@@ -168,8 +213,40 @@ def main():
                 node['tag']='proxy-'+key[:16]
                 nodes.setdefault(key,node)
                 groups[group].setdefault(key,name)
-        print(f'{group}: found={found}, skipped={skipped}, unique={len(groups[group])}',flush=True)
+        raw_count = 0
+        raw_file = OUT / f'{group}.txt'
+        if raw_file.exists():
+            for link in raw_file.read_text(encoding='utf-8-sig').splitlines():
+                link = link.strip()
+                if not link.startswith('vless://'):
+                    continue
+                if not re.search(r'[?&]fm=', link.split('#',1)[0]):
+                    continue
+                raw_masks.setdefault(link.split('#',1)[0], link)
+                try:
+                    node, name = masked_vless(link)
+                except ValueError as exc:
+                    reason = str(exc)
+                    # No credentials or raw links in Actions logs.
+                    parse_errors[reason if reason in {'unsupported_parameter','unsupported_transport','unsupported_security','invalid_finalmask','missing_reality_parameters','duplicate_parameter'} else 'invalid_link'] += 1
+                    continue
+                except Exception:
+                    parse_errors['invalid_link'] += 1
+                    continue
+                key = hashlib.sha256(json.dumps(node,sort_keys=True).encode()).hexdigest()
+                node['tag'] = 'proxy-' + key[:16]
+                nodes.setdefault(key,node)
+                raw_links.setdefault(key,link)
+                groups[group].setdefault(key,name)
+                raw_count += 1
+        print(f'{group}: found={found}, skipped={skipped}, raw_finalmask={raw_count}, unique={len(groups[group])}',flush=True)
+    print('FinalMask import:',len(raw_links),'parse errors:',dict(parse_errors),flush=True)
+    # Publish native links verbatim for phone-side tests (not marked as checked).
+    (OUT/'finalmask.txt').write_text('\n'.join(raw_masks.values()),encoding='utf-8')
     queue=[]; seen=set(); white=list(groups['white']); black=list(groups['black'])
+    # Ensure original masked candidates are checked before the general limit.
+    for key in raw_links:
+        queue.append((key,nodes[key])); seen.add(key)
     for i in range(max(len(white),len(black))):
         for keys in (white,black):
             if i<len(keys) and keys[i] not in seen:
@@ -186,6 +263,9 @@ def main():
             errors[status]+=1
             if i%25==0 or i==len(queue): print(f'Checked {i}/{len(queue)} | Internet: {len(alive)} | YouTube: {len(youtube)}',flush=True)
     print('Diagnostics:',dict(errors),flush=True)
+    print('FinalMask results:', 'internet=',len(set(raw_links)&set(alive)), 'youtube=',len(set(raw_links)&set(youtube)),flush=True)
+    for file, passed in (('finalmask-checked.txt',set(alive)|set(youtube)),('youtube-native.txt',set(youtube))):
+        (OUT/file).write_text('\n'.join(raw_links[k] for k in raw_links if k in passed),encoding='utf-8')
     if not alive and not youtube: raise RuntimeError('No working servers. Keep old website.')
     groups['all']={**groups['white'],**groups['black']}
     titles={'all':'⚡ Автоподбор','white':'⚪ Белые списки','black':'⚫ Чёрные списки'}
@@ -228,6 +308,9 @@ def main():
         if not keys: print('WARNING: No working internet servers in '+group,flush=True)
     write_json('youtube-happ.json',([auto('🔴 YouTube | Автоподбор',yt_ranked,YOUTUBE_URL)] if yt_ranked else [])+[single(k,youtube[k]) for k in yt_ranked])
     card('🔴 YouTube','youtube-happ.json',len(yt_ranked))
+    cards.append(f'<section><h2>FinalMask — исходные ссылки для Happ</h2><p>Кандидатов без проверки: {len(raw_masks)}</p><button onclick="copy(\'finalmask.txt\')">Копировать подписку</button></section>')
+    card('FinalMask — прошли проверку GitHub','finalmask-checked.txt',len(set(raw_links)&(set(alive)|set(youtube))))
+    card('YouTube — исходные ссылки','youtube-native.txt',len(set(raw_links)&set(youtube)))
     for group in ('all','white','black'):
         count=len(set(ranked[group])|{k for k in yt_ranked if k in groups[group]})
         card(titles[group],f'{group}-happ.json',count,f'<p>Общий тест: {len(ranked[group])}</p><p><a href="{group}.txt">TXT</a> · <a href="{group}-base64.txt">Base64</a></p>')
@@ -240,12 +323,12 @@ def main():
         file=f'TOR_BRIDGES_{name}.txt'
         if (OUT/file).exists(): card(name,file,1)
     updated=datetime.now(timezone.utc).strftime('%d.%m.%Y %H:%M UTC')
-    write_json('stats.json',{'updated':updated,'checked':len(queue),'working':len(alive),'youtube':len(youtube),'white':len(ranked['white']),'black':len(ranked['black']),'countries':country_stats,'diagnostics':dict(errors)})
-    page='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VPN Auto 4.1</title><style>body{background:#10131b;color:#eee;font:16px Arial;max-width:700px;margin:30px auto;padding:18px}section{background:#202633;padding:20px;border-radius:16px;margin:15px 0}button{background:#456cf5;color:white;padding:14px;border:0;border-radius:10px;width:100%;cursor:pointer}a{color:#aabbff}</style><h1>VPN Auto 4.1</h1>'''
+    write_json('stats.json',{'updated':updated,'checked':len(queue),'working':len(alive),'youtube':len(youtube),'white':len(ranked['white']),'black':len(ranked['black']),'countries':country_stats,'diagnostics':dict(errors),'finalmask':{'imported':len(raw_links),'internet':len(set(raw_links)&set(alive)),'youtube':len(set(raw_links)&set(youtube)),'parse_errors':dict(parse_errors)}})
+    page='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VPN Auto 4.2</title><style>body{background:#10131b;color:#eee;font:16px Arial;max-width:700px;margin:30px auto;padding:18px}section{background:#202633;padding:20px;border-radius:16px;margin:15px 0}button{background:#456cf5;color:white;padding:14px;border:0;border-radius:10px;width:100%;cursor:pointer}a{color:#aabbff}</style><h1>VPN Auto 4.2</h1>'''
     page+=f'<p>{updated} · Проверено: {len(queue)} · Интернет: {len(alive)} · YouTube: {len(youtube)}</p>'+''.join(cards)
-    page+='''<p>Страна определяется по выходному IP через Cloudflare. Проверки GitHub не гарантируют доступность у вашего оператора. TXT и Tor не проверяются. YouTube: HTTPS и загрузка 2 МБ с Cloudflare не медленнее 5 Мбит/с; это не тест видеопотока Googlevideo.</p><p><a href="stats.json">Статистика</a> · <a href="https://github.com/igareck/vpn-configs-for-russia">Источник</a></p><script>async function copy(file){await navigator.clipboard.writeText(new URL(file,location.href).href);alert('Ссылка скопирована!')}</script></html>'''
+    page+='''<p>Страна определяется по выходному IP через Cloudflare. Проверки GitHub не гарантируют доступность у вашего оператора. TXT и Tor не проверяются. YouTube: HTTPS и загрузка 2 МБ с Cloudflare не медленнее 1,5 Мбит/с; это не тест видеопотока Googlevideo.</p><p><a href="stats.json">Статистика</a> · <a href="https://github.com/igareck/vpn-configs-for-russia">Источник</a></p><script>async function copy(file){await navigator.clipboard.writeText(new URL(file,location.href).href);alert('Ссылка скопирована!')}</script></html>'''
     (OUT/'index.html').write_text(page,encoding='utf-8')
-    print('VPN Auto 4.1 generated successfully',flush=True)
+    print('VPN Auto 4.2 generated successfully',flush=True)
 
 if __name__=='__main__':
     main()
