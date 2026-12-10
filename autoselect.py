@@ -243,36 +243,74 @@ groups = {
     "black": {}
 }
 
+
 for group in groups:
+    total = 0
+    accepted = 0
+    skipped = 0
+
     for profile in source[group]:
         candidates = [
             node for node in profile.get("outbounds", [])
             if node.get("protocol") in PROTOCOLS
         ]
 
-        if len(candidates) != 1:
-            continue
+        total += len(candidates)
 
-        node = copy.deepcopy(candidates[0])
+        for original in candidates:
+            node = copy.deepcopy(original)
 
-        if node.get("proxySettings"):
-            continue
+            if node.get("proxySettings"):
+                skipped += 1
+                continue
 
-        stream = node.get("streamSettings", {})
+            stream = node.get("streamSettings", {})
 
-        if stream.get("sockopt", {}).get("dialerProxy"):
-            continue
+            if stream.get("sockopt", {}).get("dialerProxy"):
+                skipped += 1
+                continue
 
-        key = fingerprint(node)
-        node["tag"] = "proxy-" + key[:16]
+            settings = node.get("settings", {})
 
-        nodes.setdefault(key, node)
+            servers = (
+                settings.get("vnext")
+                or settings.get("servers")
+            )
 
-        name = profile.get("remarks") or "VPN"
+            if not servers:
+                skipped += 1
+                continue
 
-        groups[group].setdefault(key, name)
+            key = fingerprint(node)
 
-print("Unique candidates:", len(nodes), flush=True)
+            name = (
+                node.get("remarks")
+                or node.get("tag")
+                or profile.get("remarks")
+                or "VPN"
+            )
+
+            address = servers[0].get("address", "")
+            port = servers[0].get("port", 443)
+            protocol = node.get("protocol", "").upper()
+
+            name = f"{protocol} | {name} | {address}:{port}"
+
+            node["tag"] = "proxy-" + key[:16]
+
+            nodes.setdefault(key, node)
+            groups[group].setdefault(key, name)
+
+            accepted += 1
+
+    print(
+        f"{group}: found={total}, "
+        f"accepted={accepted}, "
+        f"skipped={skipped}, "
+        f"unique={len(groups[group])}",
+        flush=True
+    )
+
 
 queue = []
 seen = set()
