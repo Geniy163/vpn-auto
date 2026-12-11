@@ -77,7 +77,7 @@ COUNTRIES = {
 
 
 def parse_vless_link(link, require_finalmask=False):
-    """Parse VLESS link into Xray outbound without disabling TLS verification."""
+    """Parse VLESS URI into an Xray outbound while keeping TLS verification enabled."""
     u = urlsplit(link)
     if u.scheme != "vless" or not u.hostname or not u.port or not u.username:
         raise ValueError("not_vless")
@@ -122,10 +122,12 @@ def parse_vless_link(link, require_finalmask=False):
         if not isinstance(mask, dict) or not mask:
             raise ValueError("invalid_finalmask")
 
-    stream = {
-        "network": "raw" if (net == "raw" or (net == "tcp" and mask)) else ("xhttp" if net == "splithttp" else net),
-        "security": security,
-    }
+    stream_net = (
+        "raw"
+        if (net == "raw" or (net == "tcp" and mask))
+        else ("xhttp" if net == "splithttp" else net)
+    )
+    stream = {"network": stream_net, "security": security}
     if mask:
         stream["finalmask"] = mask
 
@@ -185,9 +187,8 @@ def parse_vless_link(link, require_finalmask=False):
             hu_cfg["host"] = get("host")
         stream["httpupgradeSettings"] = hu_cfg
 
-    user_id = str(uuid.UUID(unquote(u.username)))
     user = {
-        "id": user_id,
+        "id": str(uuid.UUID(unquote(u.username))),
         "encryption": get("encryption", "none"),
     }
     if get("flow"):
@@ -211,12 +212,16 @@ def parse_vless_link(link, require_finalmask=False):
 
 
 def link_fingerprint(link):
-    """Build a (protocol, host, port, credential) tuple for matching JSON nodes back to native TXT links."""
     try:
         u = urlsplit(link)
         scheme = u.scheme.lower()
         if scheme == "vless" and u.hostname and u.port and u.username:
-            return ("vless", u.hostname.lower(), int(u.port), str(uuid.UUID(unquote(u.username))).lower())
+            return (
+                "vless",
+                u.hostname.lower(),
+                int(u.port),
+                str(uuid.UUID(unquote(u.username))).lower(),
+            )
         if scheme == "trojan" and u.hostname and u.port and u.username:
             return ("trojan", u.hostname.lower(), int(u.port), unquote(u.username))
     except Exception:
@@ -246,7 +251,6 @@ def endpoints(node):
 
 
 def enforce_tls_verification(node):
-    """Ensure allowInsecure is never enabled."""
     tls = node.get("streamSettings", {}).get("tlsSettings")
     if isinstance(tls, dict) and tls.get("allowInsecure"):
         tls["allowInsecure"] = False
@@ -291,7 +295,7 @@ def collect_server_domains(selected_nodes):
     domains = []
     for n in selected_nodes:
         for ep in endpoints(n):
-            addr = ep.get("address", "").strip()
+            addr = str(ep.get("address", "")).strip()
             if not addr:
                 continue
             try:
@@ -510,7 +514,12 @@ def curl_meta(port, url, timeout, body=False, max_size=16384):
             "%{http_code} %{time_total} %{size_download}",
         ]
     try:
-        r = subprocess.run(args + [url], capture_output=True, text=True, timeout=timeout + 2)
+        r = subprocess.run(
+            args + [url],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 2,
+        )
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return 28, "", "timeout"
@@ -520,7 +529,6 @@ def curl_meta(port, url, timeout, body=False, max_size=16384):
 
 def probe_204(port, url, timeout, limit):
     values = []
-    last_reason = "probe_failed"
     for _ in range(2):
         rc, out, err = curl_meta(port, url, timeout, body=False)
         parts = out.split()
@@ -537,15 +545,13 @@ def probe_204(port, url, timeout, limit):
 
 
 def check_youtube_endpoints(port):
-    # 1. Verify TLS + HTTP response from YouTube Innertube API
-    rc, out, err = curl_meta(port, YOUTUBE_API_URL, 6, body=False)
+    rc, out, _ = curl_meta(port, YOUTUBE_API_URL, 6, body=False)
     parts = out.split()
     code = parts[0] if parts else ""
     if rc != 0 or code not in ("200", "204", "301", "302", "400", "404"):
         return False, "yt_api_failed"
 
-    # 2. Verify real binary transfer from YouTube media CDN (ytimg)
-    rc, out, err = curl_meta(port, YOUTUBE_IMG_URL, 8, body=False)
+    rc, out, _ = curl_meta(port, YOUTUBE_IMG_URL, 8, body=False)
     parts = out.split()
     if rc != 0 or len(parts) < 3 or parts[0] != "200" or int(float(parts[2])) < 5000:
         return False, "yt_media_failed"
@@ -622,7 +628,16 @@ def check(item):
                 for _ in range(30):
                     if process.poll() is not None:
                         err_text = err_path.read_text(encoding="utf-8", errors="ignore")
-                        return key, None, None, None, None, False, False, classify_xray_error(err_text)
+                        return (
+                            key,
+                            None,
+                            None,
+                            None,
+                            None,
+                            False,
+                            False,
+                            classify_xray_error(err_text),
+                        )
                     try:
                         with socket.create_connection(("127.0.0.1", port), timeout=0.1):
                             break
@@ -631,13 +646,16 @@ def check(item):
                 else:
                     return key, None, None, None, None, False, False, "startup_timeout"
 
-            # Xray accepted config and opened local SOCKS port
             xray_ok = True
             latency_limit = WHITE_MAX_LATENCY if is_white else MAX_LATENCY
-            ms, reason = probe_204(port, PROBE_URL, 6 if not is_white else 8, latency_limit)
+            ms, reason = probe_204(
+                port,
+                PROBE_URL,
+                8 if is_white else 6,
+                latency_limit,
+            )
 
             if ms is None:
-                # For whitelist candidates, check direct TCP reachability for Tier-2 phone-side fallback
                 tcp_ok = tcp_reachable(node) if is_white else False
                 return key, None, None, None, None, xray_ok, tcp_ok, reason
 
@@ -653,7 +671,11 @@ def check(item):
             yt_status = "ok"
             net_type = node.get("streamSettings", {}).get("network", "")
 
-            if net_type != "grpc" and country not in BLOCKED_YT_COUNTRIES:
+            if net_type == "grpc":
+                yt_status = "grpc_excluded"
+            elif country in BLOCKED_YT_COUNTRIES:
+                yt_status = "blocked_country"
+            else:
                 cand_yt, yt_reason = probe_204(port, YOUTUBE_URL, 8, YOUTUBE_MAX_LATENCY)
                 if cand_yt is not None:
                     yt_ep_ok, yt_ep_reason = check_youtube_endpoints(port)
@@ -669,7 +691,8 @@ def check(item):
                 else:
                     yt_status = yt_reason
 
-            return key, ms, yt_ms, yt_mbps, country, xray_ok, True, "ok" if yt_ms is not None else f"ok_no_yt:{yt_status}"
+            status = "ok" if yt_ms is not None else f"ok_no_yt:{yt_status}"
+            return key, ms, yt_ms, yt_mbps, country, xray_ok, True, status
     except Exception:
         return key, None, None, None, None, False, False, "exception"
     finally:
@@ -702,7 +725,6 @@ def update_history(history, checked_keys, alive_keys, yt_keys):
     updated = {}
     checked_short = {k[:16]: k for k in checked_keys}
 
-    # Keep only currently known or recently seen nodes, cap window at 20 runs
     for short_k, entry in nodes_hist.items():
         if not isinstance(entry, dict):
             continue
@@ -710,12 +732,11 @@ def update_history(history, checked_keys, alive_keys, yt_keys):
         ok = int(entry.get("ok", 0))
         yt = int(entry.get("yt", 0))
         if short_k not in checked_short:
-            # Gradually decay unseen entries
             if seen > 1:
                 updated[short_k] = {
-                    "seen": max(1, seen - 1),
-                    "ok": max(0, min(ok, seen - 1)),
-                    "yt": max(0, min(yt, seen - 1)),
+                    "seen": seen - 1,
+                    "ok": min(ok, seen - 1),
+                    "yt": min(yt, seen - 1),
                 }
             continue
         updated[short_k] = {"seen": seen, "ok": ok, "yt": yt}
@@ -725,4 +746,716 @@ def update_history(history, checked_keys, alive_keys, yt_keys):
         seen = cur["seen"] + 1
         ok = cur["ok"] + (1 if full_k in alive_keys else 0)
         yt = cur["yt"] + (1 if full_k in yt_keys else 0)
-        if seen
+        if seen > 20:
+            scale = 20.0 / seen
+            seen = 20
+            ok = min(20, round(ok * scale))
+            yt = min(20, round(yt * scale))
+        updated[short_k] = {"seen": seen, "ok": ok, "yt": yt}
+
+    # Cap stored history size
+    if len(updated) > 5000:
+        top_keys = sorted(
+            updated,
+            key=lambda sk: (updated[sk]["ok"], updated[sk]["seen"]),
+            reverse=True,
+        )[:5000]
+        updated = {sk: updated[sk] for sk in top_keys}
+
+    return {
+        "runs": int(history.get("runs", 0)) + 1,
+        "nodes": updated,
+    }
+
+
+def write_json(name, data):
+    (OUT / name).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def write_lines(name, lines):
+    (OUT / name).write_text("\n".join(lines), encoding="utf-8")
+
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    source = json.loads(Path("profiles.json").read_text(encoding="utf-8"))
+    link_sources_path = Path("link_sources.json")
+    link_sources = (
+        json.loads(link_sources_path.read_text(encoding="utf-8"))
+        if link_sources_path.exists()
+        else {"white": {}, "black": {}}
+    )
+
+    nodes = {}
+    companions = {}
+    meta = {}
+    groups = {"white": {}, "black": {}}
+    raw_links = {}
+    raw_masks = {}
+    fp_to_link = {}
+    existing_fps = {"white": set(), "black": set()}
+    parse_errors = Counter()
+
+    # 1. Index native TXT links first to map JSON nodes back to native Happ URIs
+    for group in ("white", "black"):
+        raw_file = OUT / f"{group}.txt"
+        if not raw_file.exists():
+            continue
+        for link in raw_file.read_text(encoding="utf-8-sig").splitlines():
+            link = link.strip()
+            if not link:
+                continue
+            fp = link_fingerprint(link)
+            if fp:
+                fp_to_link.setdefault(fp, link)
+
+    # 2. Import JSON outbounds including dependent dialerProxy (fragment) chains
+    for group in ("white", "black"):
+        found = skipped = imported_frag = 0
+        for profile in source.get(group, []):
+            src_name = profile.get("_source", "")
+            outbounds = profile.get("outbounds", [])
+            by_tag = {
+                o.get("tag"): o
+                for o in outbounds
+                if isinstance(o, dict) and o.get("tag")
+            }
+
+            for original in outbounds:
+                if not isinstance(original, dict) or original.get("protocol") not in PROTOCOLS:
+                    continue
+                found += 1
+                node = copy.deepcopy(original)
+
+                if node.get("proxySettings") or not endpoints(node):
+                    skipped += 1
+                    continue
+
+                dialer_node = None
+                sockopt = node.get("streamSettings", {}).get("sockopt", {})
+                dialer_tag = sockopt.get("dialerProxy") if isinstance(sockopt, dict) else None
+                if dialer_tag:
+                    cand_dialer = by_tag.get(dialer_tag)
+                    if (
+                        not cand_dialer
+                        or cand_dialer.get("protocol") != "freedom"
+                        or cand_dialer.get("proxySettings")
+                        or cand_dialer.get("streamSettings", {}).get("sockopt", {}).get("dialerProxy")
+                    ):
+                        skipped += 1
+                        continue
+                    dialer_node = copy.deepcopy(cand_dialer)
+                    dialer_node.pop("tag", None)
+                    dialer_node.pop("remarks", None)
+                    imported_frag += 1
+
+                enforce_tls_verification(node)
+                name = node.pop("remarks", None) or node.get("tag") or "VPN"
+                node.pop("tag", None)
+
+                hash_obj = copy.deepcopy(node)
+                if dialer_node is not None:
+                    hash_obj["streamSettings"]["sockopt"]["dialerProxy"] = "__dialer__"
+                    key_payload = {"node": hash_obj, "dialer": dialer_node}
+                else:
+                    key_payload = hash_obj
+
+                key = hashlib.sha256(
+                    json.dumps(key_payload, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                node["tag"] = "proxy-" + key[:16]
+
+                if dialer_node is not None:
+                    dialer_node["tag"] = "dialer-" + key[:16]
+                    node["streamSettings"]["sockopt"]["dialerProxy"] = dialer_node["tag"]
+                    companions.setdefault(key, dialer_node)
+
+                nodes.setdefault(key, node)
+                groups[group].setdefault(key, name)
+
+                fp = node_fingerprint(node)
+                if fp:
+                    existing_fps[group].add(fp)
+
+                m = meta.setdefault(
+                    key,
+                    {
+                        "has_finalmask": False,
+                        "has_fragment": False,
+                        "from_checked_white": False,
+                        "is_white": False,
+                    },
+                )
+                if node.get("streamSettings", {}).get("finalmask"):
+                    m["has_finalmask"] = True
+                if dialer_node is not None:
+                    m["has_fragment"] = True
+                if group == "white":
+                    m["is_white"] = True
+                    if "checked" in src_name.lower():
+                        m["from_checked_white"] = True
+
+        # 3. Import FinalMask VLESS links + missing whitelist VLESS links directly from TXT
+        raw_fm_count = 0
+        raw_extra_white = 0
+        raw_file = OUT / f"{group}.txt"
+        if raw_file.exists():
+            for link in raw_file.read_text(encoding="utf-8-sig").splitlines():
+                link = link.strip()
+                if not link.startswith("vless://"):
+                    continue
+                base_link = link.split("#", 1)[0]
+                has_fm = bool(re.search(r"[?&]fm=", base_link))
+                if has_fm:
+                    raw_masks.setdefault(base_link, link)
+                else:
+                    if group != "white":
+                        continue
+                    fp = link_fingerprint(link)
+                    if fp and fp in existing_fps["white"]:
+                        continue
+
+                try:
+                    node, name, is_masked = parse_vless_link(link, require_finalmask=has_fm)
+                except ValueError as exc:
+                    if has_fm:
+                        reason = str(exc)
+                        allowed_reasons = {
+                            "unsupported_parameter",
+                            "unsupported_transport",
+                            "unsupported_security",
+                            "invalid_finalmask",
+                            "missing_reality_parameters",
+                            "duplicate_parameter",
+                            "invalid_port",
+                        }
+                        parse_errors[reason if reason in allowed_reasons else "invalid_link"] += 1
+                    continue
+                except Exception:
+                    if has_fm:
+                        parse_errors["invalid_link"] += 1
+                    continue
+
+                enforce_tls_verification(node)
+                key = hashlib.sha256(
+                    json.dumps(node, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                node["tag"] = "proxy-" + key[:16]
+                nodes.setdefault(key, node)
+                raw_links.setdefault(key, link)
+                groups[group].setdefault(key, name)
+
+                src_name = link_sources.get(group, {}).get(base_link, "")
+                m = meta.setdefault(
+                    key,
+                    {
+                        "has_finalmask": False,
+                        "has_fragment": False,
+                        "from_checked_white": False,
+                        "is_white": False,
+                    },
+                )
+                if is_masked:
+                    m["has_finalmask"] = True
+                    raw_fm_count += 1
+                else:
+                    raw_extra_white += 1
+                if group == "white":
+                    m["is_white"] = True
+                    if "checked" in src_name.lower():
+                        m["from_checked_white"] = True
+
+        print(
+            f"{group}: found={found}, fragment_kept={imported_frag}, skipped={skipped}, "
+            f"raw_finalmask={raw_fm_count}, raw_extra_white={raw_extra_white}, unique={len(groups[group])}",
+            flush=True,
+        )
+
+    print("FinalMask links:", len(raw_masks), "imported:", len(raw_links), "parse_errors:", dict(parse_errors), flush=True)
+    write_lines("finalmask.txt", list(raw_masks.values()))
+
+    # 4. Build prioritized candidate queue
+    queue = []
+    seen = set()
+
+    def enqueue(k):
+        if k not in seen and k in nodes:
+            seen.add(k)
+            is_white = k in groups["white"]
+            queue.append((k, nodes[k], companions.get(k), is_white))
+
+    # Priority 1: FinalMask links
+    for k in raw_links:
+        if meta.get(k, {}).get("has_finalmask"):
+            enqueue(k)
+
+    # Priority 2: Whitelist fragment & checked candidates
+    for k in groups["white"]:
+        m = meta.get(k, {})
+        if m.get("has_fragment") or m.get("from_checked_white"):
+            enqueue(k)
+
+    # Priority 3: Interleave remaining white and black candidates
+    white_keys = list(groups["white"])
+    black_keys = list(groups["black"])
+    for i in range(max(len(white_keys), len(black_keys))):
+        if i < len(white_keys):
+            enqueue(white_keys[i])
+        if i < len(black_keys):
+            enqueue(black_keys[i])
+
+    queue = queue[:MAX_CANDIDATES]
+
+    # 5. Parallel Xray checks
+    alive = {}
+    white_alive = {}
+    youtube = {}
+    youtube_speed = {}
+    geo = {}
+    xray_valid = set()
+    tcp_alive = set()
+    errors = Counter()
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = [pool.submit(check, item) for item in queue]
+        for i, f in enumerate(as_completed(futures), 1):
+            key, ms, yt_ms, yt_mbps, country, x_ok, t_ok, status = f.result()
+            if x_ok:
+                xray_valid.add(key)
+            if t_ok:
+                tcp_alive.add(key)
+            if ms is not None:
+                if key in groups["white"]:
+                    white_alive[key] = ms
+                if ms <= MAX_LATENCY:
+                    alive[key] = ms
+            if yt_ms is not None and yt_mbps is not None:
+                youtube[key] = yt_ms
+                youtube_speed[key] = yt_mbps
+            if country:
+                geo[key] = country
+            errors[status] += 1
+            if i % 50 == 0 or i == len(queue):
+                print(
+                    f"Checked {i}/{len(queue)} | Internet: {len(alive)} | "
+                    f"White: {len(white_alive)} | YouTube: {len(youtube)}",
+                    flush=True,
+                )
+
+    print("Diagnostics:", dict(errors), flush=True)
+
+    # 6. Load & update rolling stability history
+    old_history = load_history()
+    checked_keys = [item[0] for item in queue]
+    new_history = update_history(
+        old_history,
+        checked_keys,
+        set(alive) | set(white_alive),
+        set(youtube),
+    )
+    write_json("history.json", new_history)
+    hist_nodes = new_history["nodes"]
+
+    def stability(k, yt=False):
+        entry = hist_nodes.get(k[:16], {"seen": 1, "ok": 1, "yt": 1 if yt else 0})
+        seen_c = max(1, int(entry.get("seen", 1)))
+        hits = int(entry.get("yt" if yt else "ok", 0))
+        return (hits + 1.0) / (seen_c + 2.0)
+
+    def get_native_link(k):
+        if k in raw_links:
+            return raw_links[k]
+        fp = node_fingerprint(nodes[k])
+        if fp and fp in fp_to_link:
+            return fp_to_link[fp]
+        return None
+
+    def collect_native_links(keys):
+        result = []
+        seen_l = set()
+        for k in keys:
+            link = get_native_link(k)
+            if link:
+                base = link.split("#", 1)[0]
+                if base not in seen_l:
+                    seen_l.add(base)
+                    result.append(link)
+        return result
+
+    fm_passed = set(alive) | set(white_alive) | set(youtube)
+    fm_checked_links = [
+        raw_links[k]
+        for k in raw_links
+        if meta.get(k, {}).get("has_finalmask") and k in fm_passed
+    ]
+    yt_native_fm = [raw_links[k] for k in raw_links if k in youtube]
+    write_lines("finalmask-checked.txt", fm_checked_links)
+    write_lines("youtube-native.txt", yt_native_fm)
+
+    if not alive and not youtube and not white_alive:
+        raise RuntimeError("No working servers. Keep old website.")
+
+    groups["all"] = {**groups["white"], **groups["black"]}
+
+    # 7. Rank the 4 specialized auto-selectors
+    # (1) Авто — все сайты: global, balance latency + stability
+    all_ranked = sorted(
+        alive,
+        key=lambda k: alive[k] / (0.6 + 0.8 * stability(k)),
+    )
+
+    # (2) Авто — YouTube в РФ: global + block QUIC, ranked by speed & stability
+    yt_ranked = sorted(
+        youtube,
+        key=lambda k: (
+            -(youtube_speed[k] * (0.7 + 0.6 * stability(k, yt=True)))
+            + (youtube[k] / 1500.0)
+        ),
+    )
+
+    # (3) Авто — обычные сайты: global, lowest latency (prefer <= 2000ms) without YouTube overhead
+    sites_ranked = sorted(
+        alive,
+        key=lambda k: (
+            0 if alive[k] <= SITES_FAST_LATENCY else 1,
+            alive[k] * (1.15 - 0.25 * stability(k)),
+        ),
+    )
+
+    # (4) Авто — белые списки: Tier-1 HTTPS <= 6500ms + Tier-2 TCP-reachable fallback for phone-side selection
+    white_tier1 = sorted(
+        white_alive,
+        key=lambda k: (
+            0 if (meta.get(k, {}).get("has_finalmask") or meta.get(k, {}).get("has_fragment")) else 1,
+            white_alive[k] / (0.6 + 0.8 * stability(k)),
+        ),
+    )
+    white_tier2 = [
+        k
+        for k in groups["white"]
+        if k not in white_alive and k in xray_valid and k in tcp_alive
+    ]
+    white_tier2.sort(
+        key=lambda k: (
+            0 if meta.get(k, {}).get("has_finalmask") else 1,
+            0 if meta.get(k, {}).get("has_fragment") else 1,
+            0 if meta.get(k, {}).get("from_checked_white") else 1,
+        )
+    )
+    white_combined = list(white_tier1)
+    if len(white_combined) < MAX_NODES_WHITE:
+        white_combined.extend(white_tier2[: MAX_NODES_WHITE - len(white_combined)])
+
+    black_ranked = sorted(
+        (k for k in groups["black"] if k in alive),
+        key=lambda k: alive[k] / (0.6 + 0.8 * stability(k)),
+    )
+
+    def make_auto(title, keys, max_nodes, probe_url=PROBE_URL, probe_interval="30s", block_quic=False):
+        selected = []
+        for k in keys:
+            if k in xray_valid:
+                selected.append(k)
+            if len(selected) >= max_nodes:
+                break
+        if not selected:
+            return None, []
+
+        sel_nodes = [nodes[k] for k in selected]
+        sel_comps = [companions[k] for k in selected if k in companions]
+        cfg = build_config(
+            f"{title} ({len(selected)})",
+            sel_nodes,
+            companion_nodes=sel_comps,
+            auto=True,
+            probe_url=probe_url,
+            probe_interval=probe_interval,
+            block_quic=block_quic,
+        )
+        if validate_xray_config(cfg):
+            return cfg, selected
+
+        # Fallback: drop any single incompatible node and rebuild
+        valid_keys = []
+        for k in selected:
+            single_cfg = build_config(
+                "single-check",
+                [nodes[k]],
+                companion_nodes=[companions[k]] if k in companions else [],
+                auto=False,
+            )
+            if validate_xray_config(single_cfg):
+                valid_keys.append(k)
+        if not valid_keys:
+            return None, []
+        cfg = build_config(
+            f"{title} ({len(valid_keys)})",
+            [nodes[k] for k in valid_keys],
+            companion_nodes=[companions[k] for k in valid_keys if k in companions],
+            auto=True,
+            probe_url=probe_url,
+            probe_interval=probe_interval,
+            block_quic=block_quic,
+        )
+        return (cfg, valid_keys) if validate_xray_config(cfg) else (None, [])
+
+    def make_single(k):
+        if k in youtube:
+            tag_ms = f"{youtube[k]} ms · {youtube_speed[k]} Mbps"
+        elif k in alive:
+            tag_ms = f"{alive[k]} ms"
+        elif k in white_alive:
+            tag_ms = f"{white_alive[k]} ms"
+        else:
+            tag_ms = "TCP"
+        return build_config(
+            f"[{tag_ms}] {geo.get(k, '??')} | {groups['all'][k]}",
+            [nodes[k]],
+            companion_nodes=[companions[k]] if k in companions else [],
+            auto=False,
+        )
+
+    # 8. Generate the 4 dedicated auto-selector subscriptions (JSON + Native TXT)
+    auto_all_cfg, auto_all_keys = make_auto(
+        "🌐 Авто — все сайты",
+        all_ranked,
+        MAX_NODES_ALL,
+        probe_url=PROBE_URL,
+    )
+    auto_yt_cfg, auto_yt_keys = make_auto(
+        "▶️ Авто — YouTube в РФ",
+        yt_ranked,
+        MAX_NODES_YOUTUBE,
+        probe_url=YOUTUBE_URL,
+        block_quic=True,
+    )
+    auto_sites_cfg, auto_sites_keys = make_auto(
+        "⚡ Авто — обычные сайты",
+        sites_ranked,
+        MAX_NODES_SITES,
+        probe_url=PROBE_URL,
+    )
+    auto_white_cfg, auto_white_keys = make_auto(
+        "⚪ Авто — белые списки",
+        white_combined,
+        MAX_NODES_WHITE,
+        probe_url=PROBE_URL,
+        probe_interval="45s",
+    )
+
+    def publish_auto_bundle(prefix, cfg, picked_keys, pool_keys):
+        profiles = ([cfg] if cfg else []) + [make_single(k) for k in pool_keys[:30]]
+        write_json(f"{prefix}-happ.json", profiles)
+        native = collect_native_links(list(dict.fromkeys(picked_keys + pool_keys[:40])))
+        write_lines(f"{prefix}-native.txt", native)
+        return len(picked_keys), len(native)
+
+    n_all, n_all_txt = publish_auto_bundle("auto-all", auto_all_cfg, auto_all_keys, all_ranked)
+    n_yt, n_yt_txt = publish_auto_bundle("auto-youtube-ru", auto_yt_cfg, auto_yt_keys, yt_ranked)
+    n_sites, n_sites_txt = publish_auto_bundle("auto-sites", auto_sites_cfg, auto_sites_keys, sites_ranked)
+    n_white, n_white_txt = publish_auto_bundle("auto-whitelist", auto_white_cfg, auto_white_keys, white_combined)
+
+    # 9. Preserve all existing subscriptions (countries, all/white/black/youtube)
+    country_codes = sorted(set(COUNTRIES) | set(geo.values()))
+    country_profiles = []
+    country_stats = {}
+    for code in country_codes:
+        keys = [k for k in all_ranked if geo.get(k) == code]
+        ykeys = [k for k in yt_ranked if geo.get(k) == code]
+        title = COUNTRIES.get(code, code)
+        profiles = []
+        if keys:
+            p, _ = make_auto(title + " | Автоподбор", keys, MAX_NODES_ALL)
+            if p:
+                profiles.append(p)
+                country_profiles.append(p)
+        if ykeys:
+            yp, _ = make_auto(title + " | YouTube", ykeys, MAX_NODES_YOUTUBE, probe_url=YOUTUBE_URL, block_quic=True)
+            if yp:
+                profiles.append(yp)
+        profiles.extend(make_single(k) for k in dict.fromkeys(keys + ykeys))
+        write_json(f"country-{code.lower()}-happ.json", profiles)
+        country_stats[code] = {"internet": len(keys), "youtube": len(ykeys)}
+
+    legacy_ranked = {
+        "all": all_ranked,
+        "white": white_combined,
+        "black": black_ranked,
+    }
+    legacy_titles = {
+        "all": "⚡ Автоподбор",
+        "white": "⚪ Белые списки",
+        "black": "⚫ Чёрные списки",
+    }
+    for group, keys in legacy_ranked.items():
+        profiles = []
+        if group == "all":
+            for cfg in (auto_all_cfg, auto_yt_cfg, auto_sites_cfg, auto_white_cfg):
+                if cfg:
+                    profiles.append(cfg)
+            if black_ranked:
+                bp, _ = make_auto(legacy_titles["black"], black_ranked, MAX_NODES_ALL)
+                if bp:
+                    profiles.append(bp)
+            profiles.extend(country_profiles)
+        elif group == "white":
+            if auto_white_cfg:
+                profiles.append(auto_white_cfg)
+            ykeys = [k for k in yt_ranked if k in groups["white"]]
+            if ykeys:
+                yp, _ = make_auto("🔴 YouTube | Белые списки", ykeys, MAX_NODES_YOUTUBE, probe_url=YOUTUBE_URL, block_quic=True)
+                if yp:
+                    profiles.append(yp)
+        else:
+            if keys:
+                bp, _ = make_auto(legacy_titles["black"], keys, MAX_NODES_ALL)
+                if bp:
+                    profiles.append(bp)
+            ykeys = [k for k in yt_ranked if k in groups["black"]]
+            if ykeys:
+                yp, _ = make_auto("🔴 YouTube | Автоподбор", ykeys, MAX_NODES_YOUTUBE, probe_url=YOUTUBE_URL, block_quic=True)
+                if yp:
+                    profiles.append(yp)
+
+        ykeys_g = [k for k in yt_ranked if k in groups[group]]
+        profiles.extend(make_single(k) for k in dict.fromkeys(keys + ykeys_g))
+        write_json(f"{group}-happ.json", profiles)
+
+    write_json(
+        "youtube-happ.json",
+        ([auto_yt_cfg] if auto_yt_cfg else []) + [make_single(k) for k in yt_ranked],
+    )
+
+    # 10. Build website & stats.json
+    cards = []
+
+    def card(title, file, count, extra=""):
+        button = (
+            f'<button onclick="copy(\'{file}\')">Копировать JSON-подписку</button>'
+            if count
+            else "<p>Нет подходящих серверов</p>"
+        )
+        cards.append(f"<section><h2>{title}</h2><p>Серверов: {count}</p>{button}{extra}</section>")
+
+    cards.append("<h2>4 основных автоподбора</h2>")
+    card(
+        "🌐 Авто — все сайты",
+        "auto-all-happ.json",
+        n_all,
+        f'<p>Глобальный режим · баланс пинга и стабильности · пул: {len(all_ranked)}</p>'
+        f'<p><a href="auto-all-native.txt">Резервная Native TXT ({n_all_txt})</a></p>',
+    )
+    card(
+        "▶️ Авто — YouTube в РФ",
+        "auto-youtube-ru-happ.json",
+        n_yt,
+        f'<p>Глобальный режим · QUIC/UDP:443 заблокирован · без gRPC и RU-IP · тест API + ytimg + ≥{MIN_MBPS} Мбит/с · пул: {len(yt_ranked)}</p>'
+        f'<p><a href="auto-youtube-ru-native.txt">Резервная Native TXT ({n_yt_txt})</a></p>',
+    )
+    card(
+        "⚡ Авто — обычные сайты",
+        "auto-sites-happ.json",
+        n_sites,
+        f'<p>Глобальный режим · минимальный пинг (приоритет ≤{SITES_FAST_LATENCY} мс) · пул: {len(sites_ranked)}</p>'
+        f'<p><a href="auto-sites-native.txt">Резервная Native TXT ({n_sites_txt})</a></p>',
+    )
+    card(
+        "⚪ Авто — белые списки",
+        "auto-whitelist-happ.json",
+        n_white,
+        f'<p>Глобальный режим · HTTPS-тест: {len(white_tier1)} · TCP-добор для проверки на телефоне: {max(0, n_white - len(white_tier1))}</p>'
+        f'<p><a href="auto-whitelist-native.txt">Резервная Native TXT ({n_white_txt})</a></p>',
+    )
+
+    cards.append("<h2>FinalMask и нативные ссылки</h2>")
+    cards.append(
+        f'<section><h2>FinalMask — исходные ссылки для Happ</h2>'
+        f'<p>Кандидатов без проверки: {len(raw_masks)}</p>'
+        f'<button onclick="copy(\'finalmask.txt\')">Копировать подписку</button></section>'
+    )
+    card("FinalMask — прошли проверку GitHub", "finalmask-checked.txt", len(fm_checked_links))
+    card("YouTube — исходные ссылки (FinalMask)", "youtube-native.txt", len(yt_native_fm))
+
+    cards.append("<h2>Классические подписки</h2>")
+    card("🔴 YouTube (классический адрес)", "youtube-happ.json", len(yt_ranked))
+    for group in ("all", "white", "black"):
+        count = len(set(legacy_ranked[group]) | {k for k in yt_ranked if k in groups[group]})
+        card(
+            legacy_titles[group],
+            f"{group}-happ.json",
+            count,
+            f'<p><a href="{group}.txt">TXT</a> · <a href="{group}-base64.txt">Base64</a></p>',
+        )
+
+    cards.append("<h2>Подписки по странам</h2>")
+    for code in country_codes:
+        s = country_stats[code]
+        total_c = len({k for k in set(alive) | set(youtube) if geo.get(k) == code})
+        card(
+            COUNTRIES.get(code, code),
+            f"country-{code.lower()}-happ.json",
+            total_c,
+            f'<p>Интернет: {s["internet"]} · YouTube: {s["youtube"]}</p>',
+        )
+
+    cards.append("<h2>Tor Bridges</h2>")
+    for name in ("TOP100", "ALL", "VANILLA", "OBFS4", "WEBTUNNEL"):
+        file = f"TOR_BRIDGES_{name}.txt"
+        if (OUT / file).exists():
+            card(name, file, 1)
+
+    updated = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+    write_json(
+        "stats.json",
+        {
+            "version": VERSION,
+            "updated": updated,
+            "checked": len(queue),
+            "working": len(alive),
+            "youtube": len(youtube),
+            "white_https": len(white_tier1),
+            "white_tcp_fallback": len(white_tier2),
+            "black": len(black_ranked),
+            "auto_selectors": {
+                "auto_all": {"json": n_all, "native": n_all_txt},
+                "auto_youtube_ru": {"json": n_yt, "native": n_yt_txt},
+                "auto_sites": {"json": n_sites, "native": n_sites_txt},
+                "auto_whitelist": {"json": n_white, "native": n_white_txt},
+            },
+            "countries": country_stats,
+            "diagnostics": dict(errors),
+            "finalmask": {
+                "raw_links": len(raw_masks),
+                "imported": len(raw_links),
+                "passed": len(fm_checked_links),
+                "youtube": len(yt_native_fm),
+                "parse_errors": dict(parse_errors),
+            },
+            "history_runs": new_history["runs"],
+        },
+    )
+
+    page = (
+        f'<!doctype html><html lang="ru"><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>VPN Auto {VERSION}</title>"
+        f"<style>body{{background:#10131b;color:#eee;font:16px Arial;max-width:720px;margin:30px auto;padding:18px}}"
+        f"section{{background:#202633;padding:20px;border-radius:16px;margin:15px 0}}"
+        f"button{{background:#456cf5;color:white;padding:14px;border:0;border-radius:10px;width:100%;cursor:pointer;font-size:15px}}"
+        f"a{{color:#aabbff}}</style>"
+        f"<h1>VPN Auto {VERSION}</h1>"
+        f"<p>{updated} · Проверено: {len(queue)} · Интернет: {len(alive)} · "
+        f"Белые (HTTPS): {len(white_tier1)} · YouTube: {len(youtube)}</p>"
+        + "".join(cards)
+        + '<p>Проверки в GitHub Actions являются предварительным отбором и не гарантируют доступность через конкретного мобильного оператора. '
+        'Для каждого автоподбора доступна резервная Native TXT подписка для встроенного парсера Happ.</p>'
+        '<p><a href="stats.json">Статистика</a> · <a href="history.json">История</a> · '
+        '<a href="https://github.com/igareck/vpn-configs-for-russia">Источник</a></p>'
+        '<script>async function copy(file){await navigator.clipboard.writeText(new URL(file,location.href).href);alert("Ссылка скопирована!")}</script></html>'
+    )
+    (OUT / "index.html").write_text(page, encoding="utf-8")
+    print(f"VPN Auto {VERSION} generated successfully", flush=True)
+
+
+if __name__ == "__main__":
+    main()
