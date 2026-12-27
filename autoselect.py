@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import ipaddress
@@ -16,9 +17,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-VERSION = "4.4"
+VERSION = "4.5"
 HAPP_XRAY_PATH = os.environ.get("HAPP_XRAY_PATH", "")
 OUT = Path("public")
 SITE_BASE = "https://geniy163.github.io/vpn-auto/"
@@ -47,7 +48,7 @@ YOUTUBE_IMG_URL = "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg"
 GEO_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 
 BLOCKED_YT_COUNTRIES = {"RU", "BY", "CN", "IR"}
-PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks"}
+PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks", "hysteria"}
 PRIVATE_CIDRS = [
     "127.0.0.0/8",
     "10.0.0.0/8",
@@ -97,6 +98,17 @@ def parse_vless_link(link, require_finalmask=False):
             return default
         return vals[0]
 
+    known = {"type", "headerType", "security", "fm", "fp", "sni", "pbk", "sid",
+             "spx", "pqv", "alpn", "path", "host", "serviceName", "mode", "flow",
+             "encryption", "extra", "ech", "pcs", "vcn", "cs", "insecure",
+             "allowInsecure", "packetEncoding", "packet-encoding", "Telegram",
+             "authority"}
+    if set(q) - known:
+        raise ValueError("unsupported_parameter")
+    # Xray uses its own XUDP implementation. Do not silently convert a
+    # foreign packet-address encoding into different wire semantics.
+    if get("packetEncoding", get("packet-encoding")) not in ("", "none", "xudp"):
+        raise ValueError("unsupported_packet_encoding")
     fm_raw = get("fm")
     if require_finalmask and not fm_raw:
         raise ValueError("no_finalmask")
@@ -117,11 +129,8 @@ def parse_vless_link(link, require_finalmask=False):
     if fm_raw:
         try:
             mask = json.loads(fm_raw)
-        except Exception:
-            try:
-                mask = json.loads(unquote(fm_raw))
-            except Exception as exc:
-                raise ValueError("invalid_finalmask") from exc
+        except Exception as exc:
+            raise ValueError("invalid_finalmask") from exc
         if not isinstance(mask, dict) or not mask:
             raise ValueError("invalid_finalmask")
 
@@ -157,35 +166,49 @@ def parse_vless_link(link, require_finalmask=False):
         alpn = [a.strip() for a in get("alpn").split(",") if a.strip()]
         if alpn:
             tls_settings["alpn"] = alpn
+        for key, field in (("ech", "echConfigList"), ("pcs", "pinnedPeerCertSha256"),
+                           ("vcn", "verifyPeerCertByName"), ("cs", "cipherSuites")):
+            if get(key):
+                tls_settings[field] = get(key)
         stream["tlsSettings"] = tls_settings
 
     if net == "ws":
         ws_cfg = {}
         if get("path"):
-            ws_cfg["path"] = unquote(get("path"))
+            ws_cfg["path"] = get("path")
         if get("host"):
             ws_cfg["headers"] = {"Host": get("host")}
         stream["wsSettings"] = ws_cfg
     elif net == "grpc":
         grpc_cfg = {}
         if get("serviceName"):
-            grpc_cfg["serviceName"] = unquote(get("serviceName"))
+            grpc_cfg["serviceName"] = get("serviceName")
+        if get("authority"):
+            grpc_cfg["authority"] = get("authority")
         if get("mode") == "multi":
             grpc_cfg["multiMode"] = True
         stream["grpcSettings"] = grpc_cfg
     elif net in ("xhttp", "splithttp"):
         xhttp_cfg = {}
         if get("path"):
-            xhttp_cfg["path"] = unquote(get("path"))
+            xhttp_cfg["path"] = get("path")
         if get("host"):
             xhttp_cfg["host"] = get("host")
         if get("mode"):
             xhttp_cfg["mode"] = get("mode")
+        if get("extra"):
+            try:
+                extra = json.loads(get("extra"))
+            except Exception as exc:
+                raise ValueError("invalid_xhttp_extra") from exc
+            if not isinstance(extra, dict):
+                raise ValueError("invalid_xhttp_extra")
+            xhttp_cfg["extra"] = extra
         stream["xhttpSettings"] = xhttp_cfg
     elif net == "httpupgrade":
         hu_cfg = {}
         if get("path"):
-            hu_cfg["path"] = unquote(get("path"))
+            hu_cfg["path"] = get("path")
         if get("host"):
             hu_cfg["host"] = get("host")
         stream["httpupgradeSettings"] = hu_cfg
@@ -212,6 +235,115 @@ def parse_vless_link(link, require_finalmask=False):
     }
     name = unquote(u.fragment).strip() or ("VLESS FinalMask" if mask else "VLESS")
     return node, name, bool(mask)
+
+
+def _b64(value):
+    value = unquote(value)
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode("utf-8")
+
+
+def _synthetic_vless(host, port, user, params, name):
+    addr = f"[{host}]" if ":" in host else host
+    return f"vless://{user}@{addr}:{port}?{urlencode(params)}#{name}"
+
+
+def parse_native_link(link):
+    """Import the full native variant; unsupported options stay in raw TXT."""
+    u = urlsplit(link)
+    q = parse_qs(u.query, keep_blank_values=True)
+    if any(len(v) != 1 for v in q.values()):
+        raise ValueError("duplicate_parameter")
+    params = {k: v[0] for k, v in q.items()}
+    name = unquote(u.fragment).strip()
+    if u.scheme == "vless":
+        return parse_vless_link(link)
+
+    if u.scheme == "ss":
+        if set(params) - {"udp"}:
+            raise ValueError("unsupported_ss_plugin")
+        if "@" in u.netloc:
+            raw = u.netloc.rsplit("@", 1)[0]
+            raw = unquote(raw)
+            auth = raw if ":" in raw else _b64(raw)
+            host, port = u.hostname, u.port
+        else:
+            decoded = _b64(u.netloc + u.path)
+            auth, sep, endpoint = decoded.rpartition("@")
+            if not sep:
+                raise ValueError("invalid_ss_link")
+            ep = urlsplit("ss://" + endpoint)
+            host, port = ep.hostname, ep.port
+        method, sep, password = auth.partition(":")
+        if not host or not port or not sep or not method or not password:
+            raise ValueError("invalid_ss_link")
+        return {"protocol":"shadowsocks","settings":{"servers":[
+            {"address":host,"port":port,"method":method,"password":password}]}}, name or "Shadowsocks", False
+
+    if u.scheme == "trojan":
+        if not u.hostname or not u.port or not u.username:
+            raise ValueError("invalid_trojan_link")
+        params.setdefault("security", "tls")
+        v, _, mask = parse_vless_link(_synthetic_vless(
+            u.hostname, u.port, "00000000-0000-4000-8000-000000000001", params, name))
+        password = unquote(u.netloc.rsplit("@", 1)[0])
+        v["protocol"] = "trojan"
+        v["settings"] = {"servers":[{"address":u.hostname,"port":u.port,"password":password}]}
+        return v, name or "Trojan", mask
+
+    if u.scheme == "vmess":
+        if "@" in u.netloc:
+            if not u.hostname or not u.port or not u.username:
+                raise ValueError("invalid_vmess_link")
+            uid = str(uuid.UUID(unquote(u.username)))
+            cipher = params.pop("encryption", "auto")
+            host, port = u.hostname, u.port
+        else:
+            v = json.loads(_b64(u.netloc + u.path))
+            if not isinstance(v, dict) or str(v.get("aid", "0")) != "0":
+                raise ValueError("unsupported_vmess_alterid")
+            known = {"v","ps","add","port","id","aid","scy","net","type","tls","sni","path",
+                     "host","alpn","fp","security","skip-cert-verify","insecure","pcs","vcn",
+                     "name","cs","serverPort","nation","test_name","serviceName"}
+            if any(k not in known and val not in ("",None,False) for k,val in v.items()):
+                raise ValueError("unsupported_vmess_parameter")
+            host, port = v.get("add"), int(v.get("port", 0))
+            uid = str(uuid.UUID(v["id"]))
+            cipher = v.get("scy") or v.get("security") or "auto"
+            name = name or v.get("ps") or "VMess"
+            network = v.get("net") or "tcp"
+            options = {"type":network, "security":"tls" if v.get("tls")=="tls" else "none"}
+            if network in ("tcp","raw"):
+                options["headerType"] = v.get("type") or "none"
+            if network == "grpc":
+                options["serviceName"] = v.get("serviceName") or v.get("path") or ""
+            for k in ("sni","path","host","alpn","fp","pcs","vcn","cs"):
+                if v.get(k):
+                    options[k] = v[k]
+            if set(params) - {"fp"}:
+                raise ValueError("unsupported_vmess_parameter")
+            options.update(params)
+            params = options
+        if not host or not port:
+            raise ValueError("invalid_vmess_link")
+        n, _, mask = parse_vless_link(_synthetic_vless(host, port, uid, params, name))
+        n["protocol"] = "vmess"
+        n["settings"] = {"vnext":[{"address":host,"port":int(port),
+                                    "users":[{"id":uid,"security":cipher}]}]}
+        return n,name or "VMess",mask
+
+    if u.scheme in ("hysteria2", "hy2"):
+        if set(params) - {"sni","insecure","allowInsecure","hop_interval","pinSHA256"}:
+            raise ValueError("unsupported_hysteria_parameter")
+        if not u.hostname or not u.port or not u.username:
+            raise ValueError("invalid_hysteria_link")
+        # A single-port URI has no port-hopping range. Verify the TLS peer.
+        tls = {"serverName":params.get("sni") or u.hostname,"allowInsecure":False}
+        if params.get("pinSHA256"):
+            tls["pinnedPeerCertSha256"] = params["pinSHA256"]
+        return {"protocol":"hysteria","settings":{"address":u.hostname,"port":u.port,"version":2},
+                "streamSettings":{"network":"hysteria","security":"tls","tlsSettings":tls,
+                                  "hysteriaSettings":{"version":2,"auth":unquote(u.netloc.rsplit("@",1)[0])}}}, name or "Hysteria2", False
+    raise ValueError("unsupported_protocol")
 
 
 def link_fingerprint(link):
@@ -247,6 +379,11 @@ def flatten_proxy_outbound(node):
     settings = result.get("settings")
     if not isinstance(settings, dict):
         raise ValueError("invalid_proxy_settings")
+
+    if proto == "hysteria":
+        if not settings.get("address") or not settings.get("port"):
+            raise ValueError("missing_proxy_endpoint")
+        return result
 
     nested_key = "vnext" if proto in ("vless", "vmess") else "servers"
     other_key = "servers" if nested_key == "vnext" else "vnext"
@@ -292,6 +429,9 @@ def legacy_happ_outbound(node):
     proto = result.get("protocol")
     if proto not in PROTOCOLS:
         return result
+
+    if proto == "hysteria":
+        return flatten_proxy_outbound(result)
 
     # Validate that the source represents one endpoint without conflicts.
     flat = flatten_proxy_outbound(result)["settings"]
@@ -410,10 +550,12 @@ def build_config(
         "settings": {"auth": "noauth", "udp": True},
     }
     if not testing:
+        # Happ TUN forwards IP destinations. Recover the actual host from HTTP/TLS
+        # (not just for routing), as the upstream Happ JSON does.
         socks_inbound["sniffing"] = {
             "enabled": True,
             "destOverride": ["http", "tls", "quic"],
-            "routeOnly": True,
+            "routeOnly": False,
         }
 
     inbounds = [socks_inbound]
@@ -428,7 +570,7 @@ def build_config(
                 "sniffing": {
                     "enabled": True,
                     "destOverride": ["http", "tls", "quic"],
-                    "routeOnly": True,
+                    "routeOnly": False,
                 },
             }
         )
@@ -468,7 +610,7 @@ def build_config(
             dns_servers.insert(
                 0,
                 {
-                    "address": BOOTSTRAP_DNS,
+                    "address": f"tcp+local://{BOOTSTRAP_DNS}:53",
                     "domains": [f"full:{d}" for d in server_domains],
                     "skipFallback": True,
                 },
@@ -593,6 +735,36 @@ def validate_xray_config(cfg):
         return False
 
 
+def validate_happ_shape(cfg):
+    """Client-core syntax check only; not evidence of network connectivity."""
+    if not HAPP_XRAY_PATH:
+        return validate_xray_config(cfg)
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "happ-shape.json"
+            path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+            return subprocess.run([HAPP_XRAY_PATH,"run","-test","-c",str(path)],
+                                  capture_output=True, timeout=8).returncode == 0
+    except Exception:
+        return False
+
+
+def plausible_public_address(node):
+    """Reject clearly private destinations before publishing phone-side candidates."""
+    try:
+        for ep in endpoints(node):
+            host = str(ep["address"]).rstrip(".").lower()
+            try:
+                if not ipaddress.ip_address(host).is_global:
+                    return False
+            except ValueError:
+                if "." not in host or host.endswith((".local",".internal",".localhost",".lan")):
+                    return False
+        return bool(endpoints(node))
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def probe_happ_dns(port, timeout=6):
     """Emulate Happ's SOCKS5 UDP DNS query to its virtual resolver address."""
     def read_exact(sock, size):
@@ -680,7 +852,10 @@ def probe_happ_config(cfg, limit=WHITE_MAX_LATENCY, url=PROBE_URL):
                     return None, "startup_timeout"
             if not probe_happ_dns(port):
                 return None, "happ_virtual_dns_failed"
-            return probe_204(port, url, 8, limit)
+            # A hostname-only SOCKS test misses Android TUN IP/SNI failures.
+            # Use a reserved TEST-NET destination to require TLS sniffing to recover
+            # the real hostname; TLS certificate verification remains enabled.
+            return probe_204(port, url, 8, limit, destination_ip="192.0.2.31")
     except Exception:
         return None, "happ_probe_exception"
     finally:
@@ -723,7 +898,7 @@ def classify_xray_error(stderr_text):
     return "xray_start"
 
 
-def curl_meta(port, url, timeout, body=False, max_size=16384):
+def curl_meta(port, url, timeout, body=False, max_size=16384, destination_ip=None):
     args = [
         "curl",
         "--silent",
@@ -732,9 +907,12 @@ def curl_meta(port, url, timeout, body=False, max_size=16384):
         "",
         "--max-time",
         str(timeout),
-        "--socks5-hostname",
+        "--socks5" if destination_ip else "--socks5-hostname",
         f"127.0.0.1:{port}",
     ]
+    if destination_ip:
+        target = urlsplit(url)
+        args += ["--resolve", f"{target.hostname}:{target.port or 443}:{destination_ip}"]
     if body:
         args += ["--fail", "--max-filesize", str(max_size)]
     else:
@@ -758,10 +936,10 @@ def curl_meta(port, url, timeout, body=False, max_size=16384):
         return -1, "", "exception"
 
 
-def probe_204(port, url, timeout, limit):
+def probe_204(port, url, timeout, limit, destination_ip=None):
     values = []
     for _ in range(2):
-        rc, out, err = curl_meta(port, url, timeout, body=False)
+        rc, out, err = curl_meta(port, url, timeout, body=False, destination_ip=destination_ip)
         parts = out.split()
         code = parts[0] if parts else ""
         if rc != 0:
@@ -1023,22 +1201,11 @@ def main():
     groups = {"white": {}, "black": {}}
     raw_links = {}
     raw_masks = {}
-    fp_to_link = {}
-    existing_fps = {"white": set(), "black": set()}
     parse_errors = Counter()
-
-    # 1. Index native TXT links first to map JSON nodes back to native Happ URIs
-    for group in ("white", "black"):
-        raw_file = OUT / f"{group}.txt"
-        if not raw_file.exists():
-            continue
-        for link in raw_file.read_text(encoding="utf-8-sig").splitlines():
-            link = link.strip()
-            if not link:
-                continue
-            fp = link_fingerprint(link)
-            if fp:
-                fp_to_link.setdefault(fp, link)
+    native_protocols = Counter()
+    native_parsed = Counter()
+    native_seen = set()
+    normalized_keys = {}
 
     # 2. Import JSON outbounds including dependent dialerProxy (fragment) chains
     for group in ("white", "black"):
@@ -1094,6 +1261,15 @@ def main():
                 key = hashlib.sha256(
                     json.dumps(key_payload, sort_keys=True).encode("utf-8")
                 ).hexdigest()
+                # Keep historical identity for existing JSON nodes, but use
+                # an exact normalized representation to deduplicate native
+                # links and identical global/RU_DIRECT variants.
+                canon = flatten_proxy_outbound(node)
+                if dialer_node is not None:
+                    canon["streamSettings"]["sockopt"]["dialerProxy"] = "__dialer__"
+                    canon = {"node":canon,"dialer":dialer_node}
+                canonical_key = hashlib.sha256(json.dumps(canon,sort_keys=True).encode("utf-8")).hexdigest()
+                key = normalized_keys.setdefault(canonical_key,key)
                 node["tag"] = "proxy-" + key[:16]
 
                 if dialer_node is not None:
@@ -1103,10 +1279,6 @@ def main():
 
                 nodes.setdefault(key, node)
                 groups[group].setdefault(key, name)
-
-                fp = node_fingerprint(node)
-                if fp:
-                    existing_fps[group].add(fp)
 
                 m = meta.setdefault(
                     key,
@@ -1126,83 +1298,57 @@ def main():
                     if "checked" in src_name.lower():
                         m["from_checked_white"] = True
 
-        # 3. Import FinalMask VLESS links + missing whitelist VLESS links directly from TXT
-        raw_fm_count = 0
-        raw_extra_white = 0
+        # Import every distinct native URI as its own configuration variant.
+        # Same host/port/UUID can carry different path, SNI, ALPN or FinalMask.
+        raw_fm_count = raw_extra = 0
         raw_file = OUT / f"{group}.txt"
         if raw_file.exists():
             for link in raw_file.read_text(encoding="utf-8-sig").splitlines():
                 link = link.strip()
-                if not link.startswith("vless://"):
+                if not link:
                     continue
                 base_link = link.split("#", 1)[0]
+                scheme = base_link.partition("://")[0]
+                if base_link not in native_seen:
+                    native_seen.add(base_link)
+                    native_protocols[scheme] += 1
                 has_fm = bool(re.search(r"[?&]fm=", base_link))
                 if has_fm:
                     raw_masks.setdefault(base_link, link)
-                else:
-                    if group != "white":
-                        continue
-                    fp = link_fingerprint(link)
-                    if fp and fp in existing_fps["white"]:
-                        continue
-
                 try:
-                    node, name, is_masked = parse_vless_link(link, require_finalmask=has_fm)
-                except ValueError as exc:
-                    if has_fm:
-                        reason = str(exc)
-                        allowed_reasons = {
-                            "unsupported_parameter",
-                            "unsupported_transport",
-                            "unsupported_security",
-                            "invalid_finalmask",
-                            "missing_reality_parameters",
-                            "duplicate_parameter",
-                            "invalid_port",
-                        }
-                        parse_errors[reason if reason in allowed_reasons else "invalid_link"] += 1
+                    node, name, is_masked = parse_native_link(link)
+                    enforce_tls_verification(node)
+                    # Compare exact effective outbound, not just endpoint.
+                    flat = flatten_proxy_outbound(node)
+                    canon = hashlib.sha256(json.dumps(flat, sort_keys=True).encode("utf-8")).hexdigest()
+                    key = normalized_keys.setdefault(canon,canon)
+                except Exception as exc:
+                    # Never log passwords, UUIDs, links, or arbitrary exceptions.
+                    reason = str(exc)
+                    if not re.fullmatch(r"[a-z_]{3,48}", reason):
+                        reason = "invalid_link"
+                    parse_errors[f"{scheme}:{reason}"] += 1
                     continue
-                except Exception:
-                    if has_fm:
-                        parse_errors["invalid_link"] += 1
-                    continue
-
-                enforce_tls_verification(node)
-                key = hashlib.sha256(
-                    json.dumps(node, sort_keys=True).encode("utf-8")
-                ).hexdigest()
+                native_parsed[scheme] += 1
                 node["tag"] = "proxy-" + key[:16]
                 nodes.setdefault(key, node)
                 raw_links.setdefault(key, link)
                 groups[group].setdefault(key, name)
-
                 src_name = link_sources.get(group, {}).get(base_link, "")
-                m = meta.setdefault(
-                    key,
-                    {
-                        "has_finalmask": False,
-                        "has_fragment": False,
-                        "from_checked_white": False,
-                        "is_white": False,
-                    },
-                )
-                if is_masked:
-                    m["has_finalmask"] = True
-                    raw_fm_count += 1
-                else:
-                    raw_extra_white += 1
+                m = meta.setdefault(key, {"has_finalmask":False,"has_fragment":False,
+                                          "from_checked_white":False,"is_white":False})
+                m["has_finalmask"] |= is_masked
+                raw_fm_count += int(is_masked)
+                raw_extra += 1
                 if group == "white":
                     m["is_white"] = True
-                    if "checked" in src_name.lower():
-                        m["from_checked_white"] = True
+                    m["from_checked_white"] |= "checked" in src_name.lower()
 
-        print(
-            f"{group}: found={found}, fragment_kept={imported_frag}, skipped={skipped}, "
-            f"raw_finalmask={raw_fm_count}, raw_extra_white={raw_extra_white}, unique={len(groups[group])}",
-            flush=True,
-        )
+        print(f"{group}: found={found}, fragment_kept={imported_frag}, skipped={skipped}, "
+              f"native_finalmask={raw_fm_count}, native_parsed={raw_extra}, unique={len(groups[group])}", flush=True)
 
-    print("FinalMask links:", len(raw_masks), "imported:", len(raw_links), "parse_errors:", dict(parse_errors), flush=True)
+    print("Native formats:", dict(native_protocols), "parsed:", dict(native_parsed),
+          "errors:", dict(parse_errors), flush=True)
     write_lines("finalmask.txt", list(raw_masks.values()))
 
     # 4. Build prioritized candidate queue
@@ -1323,9 +1469,6 @@ def main():
     def get_native_link(k):
         if k in raw_links:
             return raw_links[k]
-        fp = node_fingerprint(nodes[k])
-        if fp and fp in fp_to_link:
-            return fp_to_link[fp]
         return None
 
     def collect_native_links(keys):
@@ -1346,7 +1489,7 @@ def main():
         for k in raw_links
         if meta.get(k, {}).get("has_finalmask") and k in fm_passed
     ]
-    yt_native_fm = [raw_links[k] for k in raw_links if k in youtube]
+    yt_native_fm = [raw_links[k] for k in raw_links if k in youtube and meta[k]["has_finalmask"]]
     write_lines("finalmask-checked.txt", fm_checked_links)
     write_lines("youtube-native.txt", yt_native_fm)
 
@@ -1539,6 +1682,60 @@ def main():
     n_sites, n_sites_txt = publish_auto_bundle("auto-sites", auto_sites_cfg, auto_sites_keys, sites_ranked)
     n_white, n_white_txt = publish_auto_bundle("auto-whitelist", auto_white_cfg, auto_white_keys, white_combined)
 
+    # Separate phone-side pools: a cloud failure is not proof of failure on a
+    # specific Russian carrier. Include every source variant that the Happ
+    # core accepts, in bounded pools. These are deliberately NOT advertised as
+    # working/GitHub-verified. Existing verified outputs and guards stay intact.
+    def device_config(name, keys, probe_url=PROBE_URL, block_quic=False):
+        return build_config(name, [nodes[k] for k in keys],
+                            companion_nodes=[companions[k] for k in keys if k in companions],
+                            auto=len(keys)>1, probe_url=probe_url,
+                            probe_interval="60s", block_quic=block_quic)
+
+    device_valid = set()
+    def shape_check(k):
+        if not plausible_public_address(nodes[k]):
+            return k, False
+        return k, validate_happ_shape(device_config("shape-only",[k]))
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for k, valid in pool.map(shape_check, nodes):
+            if valid:
+                device_valid.add(k)
+    device_stats = {}
+    device_files = {}
+    for group in ("white","black"):
+        # Native variants first; prioritize known CI-good as a bonus only, not a filter.
+        keys = [k for k in groups[group] if k in device_valid]
+        keys.sort(key=lambda k: (k not in happ_valid, not meta[k]["has_finalmask"],
+                                 not meta[k]["from_checked_white"], k not in raw_links))
+        for mode, probe_url, block_quic in (("general",PROBE_URL,False),("youtube",YOUTUBE_URL,True)):
+            profiles = []
+            pending = [keys[i:i+20] for i in range(0,len(keys),20)]
+            while pending:
+                subset = pending.pop(0)
+                title = f"📱 Проверка на телефоне · {group} / {mode} · пул {len(profiles)+1} ({len(subset)})"
+                cfg = device_config(title,subset,probe_url,block_quic)
+                if validate_happ_shape(cfg):
+                    profiles.append(cfg)
+                elif len(subset)>1:
+                    mid = len(subset)//2
+                    pending[0:0] = [subset[:mid],subset[mid:]]
+            filename = f"phone-{group}{'-youtube' if mode=='youtube' else ''}-happ.json"
+            write_json(filename,profiles)
+            device_files[filename] = len(profiles)
+            device_stats[f"{group}_{mode}"] = {"profiles":len(profiles),
+                "candidates":sum(len([o for o in p["outbounds"] if o.get("tag","").startswith("proxy-")]) for p in profiles)}
+    for mode,suffix in (("general",""),("youtube","-youtube")):
+        # Keep a single combined subscription for the user, with manageable
+        # auto pools rather than starting hundreds of concurrent probes.
+        merged = []
+        for group in ("white","black"):
+            merged.extend(json.loads((OUT/f"phone-{group}{suffix}-happ.json").read_text(encoding="utf-8")))
+        write_json(f"phone-all{suffix}-happ.json", merged)
+        device_stats[f"all_{mode}"] = {"profiles":len(merged),
+            "candidates":sum(device_stats[f"{g}_{mode}"]["candidates"] for g in ("white","black"))}
+    print("Phone-only syntax-valid pools:", device_stats, flush=True)
+
     # 9. Preserve all existing subscriptions (countries, all/white/black/youtube)
     country_codes = sorted(set(COUNTRIES) | set(geo.values()))
     country_profiles = []
@@ -1651,6 +1848,16 @@ def main():
         f'<p><a href="auto-whitelist-native.txt">Резервная Native TXT ({n_white_txt})</a></p>',
     )
 
+    cards.append("<h2>Автоподбор в сети телефона (все совместимые кандидаты)</h2>")
+    for group, title in (("all","Все источники"),("white","Белые списки"),("black","Чёрные списки")):
+        for mode, suffix in (("general",""),("youtube","-youtube")):
+            filename = f"phone-{group}{suffix}-happ.json"
+            stat = device_stats[f"{group}_{mode}"]
+            card(f"{title} · {'YouTube' if suffix else 'Все сайты'} · проверка на телефоне",
+                 filename, stat["candidates"],
+                 f'<p>{stat["profiles"]} пулов до 20 узлов; проверена совместимость JSON, не доступность сети. '
+                 'Выберите пул, Xray измерит задержку в вашей сети.</p>')
+
     cards.append("<h2>FinalMask и нативные ссылки</h2>")
     cards.append(
         f'<section><h2>FinalMask — исходные ссылки для Happ</h2>'
@@ -1710,9 +1917,13 @@ def main():
             "diagnostics": dict(errors),
             "happ_verified": len(happ_valid) if HAPP_XRAY_PATH else None,
             "happ_diagnostics": dict(happ_errors),
+            "phone_only": device_stats,
+            "native_downloaded": dict(native_protocols),
+            "native_parsed": dict(native_parsed),
+            "native_parse_errors": dict(parse_errors),
             "finalmask": {
                 "raw_links": len(raw_masks),
-                "imported": len(raw_links),
+                "imported": sum(meta[k]["has_finalmask"] for k in raw_links),
                 "passed": len(fm_checked_links),
                 "youtube": len(yt_native_fm),
                 "parse_errors": dict(parse_errors),
