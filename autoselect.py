@@ -2,9 +2,11 @@ import copy
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import socket
 import statistics
+import struct
 import subprocess
 import tempfile
 import time
@@ -16,7 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "4.3"
+VERSION = "4.4"
+HAPP_XRAY_PATH = os.environ.get("HAPP_XRAY_PATH", "")
 OUT = Path("public")
 SITE_BASE = "https://geniy163.github.io/vpn-auto/"
 
@@ -441,6 +444,14 @@ def build_config(
         ]
     )
 
+    if not testing:
+        # Happ forwards its TUN DNS requests through SOCKS, including the
+        # virtual address 26.26.26.2. Never send that destination to a VPN peer.
+        outbounds.append({
+            "tag": "dns-out", "protocol": "dns",
+            "settings": {"nonIPQuery": "reject"},
+        })
+
     result = {
         "remarks": name,
         "log": {"loglevel": "warning"},
@@ -450,21 +461,41 @@ def build_config(
 
     if not testing:
         server_domains = collect_server_domains(selected_nodes)
-        dns_servers = ["1.1.1.1", "8.8.8.8"]
+        # DoH over the selected proxy avoids relying on remote UDP support.
+        # Literal resolver addresses avoid a DNS bootstrap loop.
+        dns_servers = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
         if server_domains:
             dns_servers.insert(
                 0,
                 {
                     "address": BOOTSTRAP_DNS,
                     "domains": [f"full:{d}" for d in server_domains],
+                    "skipFallback": True,
                 },
             )
         result["dns"] = {
+            "tag": "dns-internal",
             "queryStrategy": "UseIPv4",
             "servers": dns_servers,
         }
 
         rules = [
+            # Match client-originated DNS only; built-in DNS traffic has its
+            # own inbound tag and must not loop back to dns-out.
+            {
+                "type": "field",
+                "inboundTag": ["socks", "http"],
+                "network": "tcp,udp",
+                "port": "53",
+                "outboundTag": "dns-out",
+            },
+            {
+                "type": "field",
+                "ip": ["26.26.26.2/32"],
+                "network": "tcp,udp",
+                "port": "53",
+                "outboundTag": "dns-out",
+            },
             {
                 "type": "field",
                 "ip": PRIVATE_CIDRS,
@@ -549,9 +580,119 @@ def validate_xray_config(cfg):
                 text=True,
                 timeout=8,
             )
+            if r.returncode != 0:
+                return False
+            if HAPP_XRAY_PATH:
+                path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+                r = subprocess.run(
+                    [HAPP_XRAY_PATH, "run", "-test", "-c", str(path)],
+                    capture_output=True, text=True, timeout=8,
+                )
             return r.returncode == 0
     except Exception:
         return False
+
+
+def probe_happ_dns(port, timeout=6):
+    """Emulate Happ's SOCKS5 UDP DNS query to its virtual resolver address."""
+    def read_exact(sock, size):
+        data = b""
+        while len(data) < size:
+            part = sock.recv(size - len(data))
+            if not part:
+                raise OSError("short SOCKS response")
+            data += part
+        return data
+
+    try:
+        # Keep the association's TCP connection open until the UDP reply.
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as control:
+            control.sendall(b"\x05\x01\x00")
+            if read_exact(control, 2) != b"\x05\x00":
+                return False
+            control.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+            header = read_exact(control, 4)
+            if header[:3] != b"\x05\x00\x00" or header[3] != 1:
+                return False
+            addr = socket.inet_ntoa(read_exact(control, 4))
+            relay_port = struct.unpack("!H", read_exact(control, 2))[0]
+            if addr not in ("0.0.0.0", "127.0.0.1") or not relay_port:
+                return False
+            qid = int.from_bytes(os.urandom(2), "big")
+            question = b"\x03www\x07gstatic\x03com\x00" + struct.pack("!HH", 1, 1)
+            request = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + question
+            frame = b"\x00\x00\x00\x01" + socket.inet_aton("26.26.26.2") + struct.pack("!H", 53)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.settimeout(timeout)
+                udp.connect(("127.0.0.1", relay_port))
+                udp.send(frame + request)
+                response = udp.recv(4096)
+            if len(response) < 22 or response[:3] != b"\x00\x00\x00" or response[3] != 1:
+                return False
+            ident, flags, questions, answers, _, _ = struct.unpack("!HHHHHH", response[10:22])
+            return ident == qid and bool(flags & 0x8000) and (flags & 15) == 0 and answers > 0
+    except (OSError, ValueError, struct.error):
+        return False
+
+
+def probe_happ_config(cfg, limit=WHITE_MAX_LATENCY, url=PROBE_URL):
+    """Run the actual published JSON via the client's Xray core.
+
+    Change only local listener ports, preventing concurrent bind collisions;
+    preserve DNS, routing, security, and dialer chain exactly.
+    """
+    if not HAPP_XRAY_PATH:
+        return None, "happ_core_unavailable"
+    runtime_cfg = copy.deepcopy(cfg)
+    reserved = []
+    process = None
+    try:
+        port = None
+        for inbound in runtime_cfg["inbounds"]:
+            listener = socket.socket()
+            reserved.append(listener)
+            listener.bind(("127.0.0.1", 0))
+            inbound["port"] = listener.getsockname()[1]
+            if inbound.get("protocol") == "socks":
+                port = inbound["port"]
+        if port is None:
+            return None, "happ_no_socks"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "happ.json"
+            log = Path(folder) / "happ.log"
+            path.write_text(json.dumps(runtime_cfg, ensure_ascii=False), encoding="utf-8")
+            for listener in reserved:
+                listener.close()
+            with log.open("w", encoding="utf-8") as out:
+                process = subprocess.Popen(
+                    [HAPP_XRAY_PATH, "run", "-c", str(path)],
+                    stdout=out, stderr=subprocess.STDOUT,
+                )
+                for _ in range(30):
+                    if process.poll() is not None:
+                        return None, classify_xray_error(log.read_text(encoding="utf-8", errors="ignore"))
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    return None, "startup_timeout"
+            if not probe_happ_dns(port):
+                return None, "happ_virtual_dns_failed"
+            return probe_204(port, url, 8, limit)
+    except Exception:
+        return None, "happ_probe_exception"
+    finally:
+        for listener in reserved:
+            listener.close()
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 def classify_curl_error(returncode, stderr_text, http_code=""):
@@ -1134,6 +1275,33 @@ def main():
 
     print("Diagnostics:", dict(errors), flush=True)
 
+    # Verify the full legacy Happ configuration, not just the modern probe.
+    # Do not advertise a new JSON server solely from a TCP fallback.
+    happ_valid = set()
+    happ_latency = {}
+    happ_errors = Counter()
+    if HAPP_XRAY_PATH:
+        def check_happ(k):
+            cfg = build_config("happ-check", [nodes[k]],
+                               companion_nodes=[companions[k]] if k in companions else [])
+            return k, *probe_happ_config(cfg)
+        candidates = sorted(set(alive) | set(white_alive) | set(youtube))
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            jobs = [pool.submit(check_happ, k) for k in candidates]
+            for f in as_completed(jobs):
+                k, ms, reason = f.result()
+                happ_errors[reason] += 1
+                if ms is not None:
+                    happ_valid.add(k)
+                    happ_latency[k] = ms
+        print(f"Happ full JSON: {len(happ_valid)}/{len(candidates)} HTTPS passed | {dict(happ_errors)}", flush=True)
+        if not happ_valid:
+            raise RuntimeError("No working Happ JSON profiles. Keep old website.")
+    else:
+        # Explicit local-development mode. CI always installs the client core.
+        happ_valid = set(xray_valid)
+        print("Happ core not configured; legacy live checks skipped", flush=True)
+
     # 6. Load & update rolling stability history
     old_history = load_history()
     checked_keys = [item[0] for item in queue]
@@ -1244,7 +1412,7 @@ def main():
     def make_auto(title, keys, max_nodes, probe_url=PROBE_URL, probe_interval="30s", block_quic=False):
         selected = []
         for k in keys:
-            if k in xray_valid:
+            if k in happ_valid:
                 selected.append(k)
             if len(selected) >= max_nodes:
                 break
@@ -1262,7 +1430,9 @@ def main():
             probe_interval=probe_interval,
             block_quic=block_quic,
         )
-        if validate_xray_config(cfg):
+        if validate_xray_config(cfg) and (
+            not HAPP_XRAY_PATH or probe_happ_config(cfg, url=probe_url)[0] is not None
+        ):
             return cfg, selected
 
         # Fallback: drop any single incompatible node and rebuild
@@ -1287,11 +1457,33 @@ def main():
             probe_interval=probe_interval,
             block_quic=block_quic,
         )
-        return (cfg, valid_keys) if validate_xray_config(cfg) else (None, [])
+        if validate_xray_config(cfg) and (
+            not HAPP_XRAY_PATH or probe_happ_config(cfg, url=probe_url)[0] is not None
+        ):
+            return cfg, valid_keys
+        # A single bad member or balancer interaction must not poison the
+        # whole auto profile. Try progressively smaller verified pools.
+        for size in (3, 1):
+            if len(valid_keys) <= size:
+                continue
+            subset = valid_keys[:size]
+            cfg = build_config(
+                f"{title} ({len(subset)})", [nodes[k] for k in subset],
+                companion_nodes=[companions[k] for k in subset if k in companions],
+                auto=True, probe_url=probe_url, probe_interval=probe_interval,
+                block_quic=block_quic,
+            )
+            if validate_xray_config(cfg) and (
+                not HAPP_XRAY_PATH or probe_happ_config(cfg, url=probe_url)[0] is not None
+            ):
+                return cfg, subset
+        return None, []
 
     def make_single(k):
         if k in youtube:
             tag_ms = f"{youtube[k]} ms · {youtube_speed[k]} Mbps"
+        elif k in happ_latency:
+            tag_ms = f"{happ_latency[k]} ms"
         elif k in alive:
             tag_ms = f"{alive[k]} ms"
         elif k in white_alive:
@@ -1334,12 +1526,14 @@ def main():
     )
 
     def publish_auto_bundle(prefix, cfg, picked_keys, pool_keys):
-        profiles = ([cfg] if cfg else []) + [make_single(k) for k in pool_keys[:30]]
+        profiles = ([cfg] if cfg else []) + [make_single(k) for k in [x for x in pool_keys if x in happ_valid][:30]]
         write_json(f"{prefix}-happ.json", profiles)
         native = collect_native_links(list(dict.fromkeys(picked_keys + pool_keys[:40])))
         write_lines(f"{prefix}-native.txt", native)
         return len(picked_keys), len(native)
 
+    if HAPP_XRAY_PATH and not any(k in happ_valid for k in all_ranked):
+        raise RuntimeError("No general Happ JSON profiles. Keep old website.")
     n_all, n_all_txt = publish_auto_bundle("auto-all", auto_all_cfg, auto_all_keys, all_ranked)
     n_yt, n_yt_txt = publish_auto_bundle("auto-youtube-ru", auto_yt_cfg, auto_yt_keys, yt_ranked)
     n_sites, n_sites_txt = publish_auto_bundle("auto-sites", auto_sites_cfg, auto_sites_keys, sites_ranked)
@@ -1363,7 +1557,7 @@ def main():
             yp, _ = make_auto(title + " | YouTube", ykeys, MAX_NODES_YOUTUBE, probe_url=YOUTUBE_URL, block_quic=True)
             if yp:
                 profiles.append(yp)
-        profiles.extend(make_single(k) for k in dict.fromkeys(keys + ykeys))
+        profiles.extend(make_single(k) for k in dict.fromkeys(keys + ykeys) if k in happ_valid)
         write_json(f"country-{code.lower()}-happ.json", profiles)
         country_stats[code] = {"internet": len(keys), "youtube": len(ykeys)}
 
@@ -1408,12 +1602,12 @@ def main():
                     profiles.append(yp)
 
         ykeys_g = [k for k in yt_ranked if k in groups[group]]
-        profiles.extend(make_single(k) for k in dict.fromkeys(keys + ykeys_g))
+        profiles.extend(make_single(k) for k in dict.fromkeys(keys + ykeys_g) if k in happ_valid)
         write_json(f"{group}-happ.json", profiles)
 
     write_json(
         "youtube-happ.json",
-        ([auto_yt_cfg] if auto_yt_cfg else []) + [make_single(k) for k in yt_ranked],
+        ([auto_yt_cfg] if auto_yt_cfg else []) + [make_single(k) for k in yt_ranked if k in happ_valid],
     )
 
     # 10. Build website & stats.json
@@ -1514,6 +1708,8 @@ def main():
             },
             "countries": country_stats,
             "diagnostics": dict(errors),
+            "happ_verified": len(happ_valid) if HAPP_XRAY_PATH else None,
+            "happ_diagnostics": dict(happ_errors),
             "finalmask": {
                 "raw_links": len(raw_masks),
                 "imported": len(raw_links),
