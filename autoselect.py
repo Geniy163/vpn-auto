@@ -233,7 +233,7 @@ def flatten_proxy_outbound(node):
     """Adapt single-endpoint legacy Xray outbounds to the flat settings schema.
 
     Keep imported nodes and their history keys intact. Convert at the config
-    boundary so both probes and published profiles use the same schema.
+    boundary for the installed Xray checker, never for Happ's JSON output.
     Never silently discard extra endpoints, users or conflicting values.
     """
     result = copy.deepcopy(node)
@@ -275,6 +275,34 @@ def flatten_proxy_outbound(node):
         merge(server)
     if not settings.get("address") or not settings.get("port"):
         raise ValueError("missing_proxy_endpoint")
+    return result
+
+
+def legacy_happ_outbound(node):
+    """Keep the original nested schema for Happ's JSON import and ping parser.
+
+    When an upstream source already supplies flat settings, convert the single
+    endpoint back to the nested form without changing connection parameters.
+    New Xray validation uses a separate, flattened copy of this same config.
+    """
+    result = copy.deepcopy(node)
+    proto = result.get("protocol")
+    if proto not in PROTOCOLS:
+        return result
+
+    # Validate that the source represents one endpoint without conflicts.
+    flat = flatten_proxy_outbound(result)["settings"]
+    settings = result["settings"]
+    key = "vnext" if proto in ("vless", "vmess") else "servers"
+    if key in settings:
+        return result
+
+    if proto in ("vless", "vmess"):
+        endpoint = {"address": flat.pop("address"), "port": flat.pop("port")}
+        endpoint["users"] = [flat]
+    else:
+        endpoint = flat
+    result["settings"] = {key: [endpoint]}
     return result
 
 
@@ -402,9 +430,11 @@ def build_config(
             }
         )
 
+    # The CI checker runs current Xray; Happ imports its original JSON format.
+    format_outbound = flatten_proxy_outbound if testing else legacy_happ_outbound
     outbounds = (
-        [flatten_proxy_outbound(node) for node in selected_nodes]
-        + [flatten_proxy_outbound(node) for node in companions]
+        [format_outbound(node) for node in selected_nodes]
+        + [format_outbound(node) for node in companions]
         + [
             {"tag": "direct", "protocol": "freedom"},
             {"tag": "block", "protocol": "blackhole"},
@@ -506,7 +536,13 @@ def validate_xray_config(cfg):
     try:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "test.json"
-            path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+            # Validate an equivalent copy using the new Xray schema; keep the
+            # published Happ config in the nested form its client expects.
+            runtime_cfg = copy.deepcopy(cfg)
+            runtime_cfg["outbounds"] = [
+                flatten_proxy_outbound(node) for node in runtime_cfg["outbounds"]
+            ]
+            path.write_text(json.dumps(runtime_cfg, ensure_ascii=False), encoding="utf-8")
             r = subprocess.run(
                 ["xray", "run", "-test", "-c", str(path)],
                 capture_output=True,
