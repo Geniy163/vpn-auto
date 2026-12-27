@@ -229,16 +229,63 @@ def link_fingerprint(link):
     return None
 
 
+def flatten_proxy_outbound(node):
+    """Adapt single-endpoint legacy Xray outbounds to the flat settings schema.
+
+    Keep imported nodes and their history keys intact. Convert at the config
+    boundary so both probes and published profiles use the same schema.
+    Never silently discard extra endpoints, users or conflicting values.
+    """
+    result = copy.deepcopy(node)
+    proto = result.get("protocol")
+    if proto not in PROTOCOLS:
+        return result
+
+    settings = result.get("settings")
+    if not isinstance(settings, dict):
+        raise ValueError("invalid_proxy_settings")
+
+    nested_key = "vnext" if proto in ("vless", "vmess") else "servers"
+    other_key = "servers" if nested_key == "vnext" else "vnext"
+    if other_key in settings:
+        raise ValueError("unexpected_nested_proxy_settings")
+    if nested_key not in settings:
+        if not settings.get("address") or not settings.get("port"):
+            raise ValueError("missing_proxy_endpoint")
+        return result
+
+    servers = settings.pop(nested_key)
+    if not isinstance(servers, list) or len(servers) != 1 or not isinstance(servers[0], dict):
+        raise ValueError("multiple_or_invalid_proxy_endpoints")
+    server = servers[0]
+
+    def merge(values):
+        for key, value in values.items():
+            if key in settings and settings[key] != value:
+                raise ValueError("conflicting_proxy_settings")
+            settings[key] = value
+
+    if proto in ("vless", "vmess"):
+        users = server.pop("users", None)
+        if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
+            raise ValueError("multiple_or_invalid_proxy_users")
+        merge(server)
+        merge(users[0])
+    else:
+        merge(server)
+    if not settings.get("address") or not settings.get("port"):
+        raise ValueError("missing_proxy_endpoint")
+    return result
+
+
 def node_fingerprint(node):
     proto = node.get("protocol")
-    s = node.get("settings", {})
     try:
+        v = flatten_proxy_outbound(node)["settings"]
         if proto == "vless":
-            v = s["vnext"][0]
-            uid = str(uuid.UUID(v["users"][0]["id"])).lower()
+            uid = str(uuid.UUID(v["id"])).lower()
             return ("vless", v["address"].lower(), int(v["port"]), uid)
         if proto == "trojan":
-            v = s["servers"][0]
             return ("trojan", v["address"].lower(), int(v["port"]), v["password"])
     except Exception:
         return None
@@ -246,8 +293,13 @@ def node_fingerprint(node):
 
 
 def endpoints(node):
-    s = node.get("settings", {})
-    return s.get("vnext") or s.get("servers") or []
+    try:
+        settings = flatten_proxy_outbound(node)["settings"]
+        if settings.get("address") and settings.get("port"):
+            return [settings]
+    except (ValueError, KeyError, TypeError):
+        pass
+    return []
 
 
 def enforce_tls_verification(node):
@@ -351,8 +403,8 @@ def build_config(
         )
 
     outbounds = (
-        copy.deepcopy(selected_nodes)
-        + copy.deepcopy(companions)
+        [flatten_proxy_outbound(node) for node in selected_nodes]
+        + [flatten_proxy_outbound(node) for node in companions]
         + [
             {"tag": "direct", "protocol": "freedom"},
             {"tag": "block", "protocol": "blackhole"},
@@ -485,6 +537,8 @@ def classify_curl_error(returncode, stderr_text, http_code=""):
 
 def classify_xray_error(stderr_text):
     err = (stderr_text or "").lower()
+    if "has been removed" in err or "no longer supported" in err:
+        return "xray_removed_feature"
     if "unknown" in err or "unsupported" in err or "finalmask" in err:
         return "xray_unsupported_feature"
     if "failed to load" in err or "invalid" in err or "parse" in err:
@@ -622,8 +676,8 @@ def check(item):
             with err_path.open("w", encoding="utf-8") as err_file:
                 process = subprocess.Popen(
                     ["xray", "run", "-c", str(cfg_path)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=err_file,
+                    stdout=err_file,
+                    stderr=subprocess.STDOUT,
                 )
                 for _ in range(30):
                     if process.poll() is not None:
