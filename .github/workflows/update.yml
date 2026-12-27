@@ -38,6 +38,15 @@ jobs:
           sudo install -m 755 xray-core/xray /usr/local/bin/xray
           xray version
 
+      - name: Install Happ compatibility core (26.10.31)
+        run: |
+          curl -fL --retry 3 https://github.com/XTLS/Xray-core/releases/download/v26.10.31/Xray-linux-64.zip -o happ-xray.zip
+          echo "e4bd9119f50ae7c41658b1abd0679ae06f98bd864a2907ff33f2f2cf7081b214  happ-xray.zip" | sha256sum -c -
+          unzip -o happ-xray.zip -d happ-xray
+          chmod +x happ-xray/xray
+          ./happ-xray/xray version
+          echo "HAPP_XRAY_PATH=$PWD/happ-xray/xray" >> "$GITHUB_ENV"
+
       - name: Download subscriptions
         run: python update.py
 
