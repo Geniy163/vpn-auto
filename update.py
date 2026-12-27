@@ -21,6 +21,7 @@ SOURCES = {
         "BLACK_VLESS_RUS_mobile",
         "BLACK_VLESS_RUS",
         "BLACK_SS+All_RUS",
+        "BLACK_SS_WEAK_DPI_RUS",
     ],
     "white": [
         "Vless-Reality-White-Lists-Rus-Mobile",
@@ -82,28 +83,32 @@ def main():
             except Exception as e:
                 print(str(e))
 
-            try:
-                if group == "black":
-                    path = f"Export/Happ/RU_DIRECT/{source}_Happ_rudirect.json"
-                else:
-                    path = f"Export/Happ/GLOBAL/{source}-Happ-global.json"
-
-                raw_json, _ = download(path, preferred_mirror=mirror_used)
-                data = json.loads(raw_json)
-
-                if isinstance(data, dict):
-                    data = [data]
-
-                if isinstance(data, list):
-                    added = 0
-                    for p in data:
-                        if isinstance(p, dict) and "outbounds" in p:
-                            p["_source"] = source
-                            profiles.append(p)
-                            added += 1
-                    print(source, "profiles:", added)
-            except Exception as e:
-                print(source, "JSON unavailable:", str(e))
+            # All distinct Happ exports: GLOBAL and RU_DIRECT may differ in
+            # transport settings, so do not choose only one representation.
+            paths = (
+                [f"Export/Happ/GLOBAL/{source}_Happ_global.json",
+                 f"Export/Happ/RU_DIRECT/{source}_Happ_rudirect.json"]
+                if group == "black" and source != "BLACK_SS_WEAK_DPI_RUS"
+                else [f"Export/Happ/GLOBAL/{source}-Happ-global.json"]
+                if group == "white" else []
+            )
+            for path in paths:
+                try:
+                    raw_json, _ = download(path, preferred_mirror=mirror_used)
+                    data = json.loads(raw_json)
+                    if isinstance(data, dict):
+                        data = [data]
+                    if isinstance(data, list):
+                        added = 0
+                        for p in data:
+                            if isinstance(p, dict) and "outbounds" in p:
+                                p["_source"] = source
+                                p["_source_path"] = path
+                                profiles.append(p)
+                                added += 1
+                        print(path, "profiles:", added)
+                except Exception as e:
+                    print("JSON unavailable:", str(e))
 
         if not profiles and not links:
             raise RuntimeError("No profiles or links: " + group)
