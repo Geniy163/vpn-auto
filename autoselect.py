@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-VERSION = "4.5"
+VERSION = "4.6"
 HAPP_XRAY_PATH = os.environ.get("HAPP_XRAY_PATH", "")
 OUT = Path("public")
 SITE_BASE = "https://geniy163.github.io/vpn-auto/"
@@ -58,6 +58,7 @@ PRIVATE_CIDRS = [
     "fc00::/7",
 ]
 BOOTSTRAP_DNS = "77.88.8.8"
+HAPP_LOCAL_DNS_PORT = 10853
 
 COUNTRIES = {
     "DE": "Германия",
@@ -574,6 +575,16 @@ def build_config(
                 },
             }
         )
+        # Happ Android's "Use local DNS" sends raw DNS requests to this
+        # loopback listener (default port 10853), not to SOCKS. Match the
+        # separate dns-in listener in upstream Igareck Happ exports.
+        inbounds.append({
+            "tag": "dns-in",
+            "listen": "127.0.0.1",
+            "port": HAPP_LOCAL_DNS_PORT,
+            "protocol": "dokodemo-door",
+            "settings": {"address": "1.1.1.1", "port": 53, "network": "tcp,udp"},
+        })
 
     # The CI checker runs current Xray; Happ imports its original JSON format.
     format_outbound = flatten_proxy_outbound if testing else legacy_happ_outbound
@@ -622,6 +633,7 @@ def build_config(
         }
 
         rules = [
+            {"type": "field", "inboundTag": ["dns-in"], "outboundTag": "dns-out"},
             # Match client-originated DNS only; built-in DNS traffic has its
             # own inbound tag and must not loop back to dns-out.
             {
@@ -807,6 +819,45 @@ def probe_happ_dns(port, timeout=6):
         return False
 
 
+def probe_happ_local_dns(port, timeout=6, domain="www.gstatic.com"):
+    """Test the actual loopback DNS listener, over UDP AND TCP as Android uses it."""
+    def query():
+        qid = int.from_bytes(os.urandom(2), "big")
+        encoded = b"".join(bytes([len(part)]) + part.encode("ascii") for part in domain.split(".")) + b"\0"
+        return qid, struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + encoded + struct.pack("!HH", 1, 1)
+
+    def valid(data, qid):
+        if len(data) < 12:
+            return False
+        ident, flags, questions, answers, _, _ = struct.unpack("!HHHHHH", data[:12])
+        return ident == qid and bool(flags & 0x8000) and (flags & 15) == 0 and answers > 0
+
+    def read_exact(sock, size):
+        data = b""
+        while len(data) < size:
+            part = sock.recv(size-len(data))
+            if not part:
+                raise OSError("short DNS response")
+            data += part
+        return data
+
+    try:
+        qid, request = query()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(timeout)
+            udp.connect(("127.0.0.1", port))
+            udp.send(request)
+            if not valid(udp.recv(4096), qid):
+                return False
+        qid, request = query()
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as tcp:
+            tcp.sendall(struct.pack("!H", len(request)) + request)
+            size = struct.unpack("!H", read_exact(tcp, 2))[0]
+            return valid(read_exact(tcp, size), qid)
+    except (OSError, ValueError, struct.error):
+        return False
+
+
 def probe_happ_config(cfg, limit=WHITE_MAX_LATENCY, url=PROBE_URL):
     """Run the actual published JSON via the client's Xray core.
 
@@ -820,6 +871,7 @@ def probe_happ_config(cfg, limit=WHITE_MAX_LATENCY, url=PROBE_URL):
     process = None
     try:
         port = None
+        local_dns_port = None
         for inbound in runtime_cfg["inbounds"]:
             listener = socket.socket()
             reserved.append(listener)
@@ -827,8 +879,16 @@ def probe_happ_config(cfg, limit=WHITE_MAX_LATENCY, url=PROBE_URL):
             inbound["port"] = listener.getsockname()[1]
             if inbound.get("protocol") == "socks":
                 port = inbound["port"]
+            elif inbound.get("tag") == "dns-in":
+                # Reserve both transports until Xray starts.
+                local_dns_port = inbound["port"]
+                udp_listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                reserved.append(udp_listener)
+                udp_listener.bind(("127.0.0.1", local_dns_port))
         if port is None:
             return None, "happ_no_socks"
+        if local_dns_port is None:
+            return None, "happ_no_local_dns"
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "happ.json"
             log = Path(folder) / "happ.log"
@@ -850,6 +910,8 @@ def probe_happ_config(cfg, limit=WHITE_MAX_LATENCY, url=PROBE_URL):
                         time.sleep(0.1)
                 else:
                     return None, "startup_timeout"
+            if not probe_happ_local_dns(local_dns_port):
+                return None, "happ_local_dns_failed"
             if not probe_happ_dns(port):
                 return None, "happ_virtual_dns_failed"
             # A hostname-only SOCKS test misses Android TUN IP/SNI failures.
